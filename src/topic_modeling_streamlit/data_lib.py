@@ -170,6 +170,7 @@ def create_corpus_core(
     tokenizer_type: str,
     dictionary_type: str,
     tokenizer_factory: Callable[..., TokenizerFactory],
+    text_dir: Path | None = None,
 ) -> tuple[list[str], pl.DataFrame]:
     """
     Pure core for corpus creation without Streamlit. Builds docs and metadata.
@@ -195,6 +196,7 @@ def create_corpus_core(
     labels: list[str] = []
     filenames: list[str] = []
     authors: list[str] = []
+    chunk_indices: list[int] = []
 
     if language == "Japanese":
         tokenizer_obj = tokenizer_factory(
@@ -217,6 +219,13 @@ def create_corpus_core(
         tokenizer = tokenizer_obj.tokenizer
         sep = " "
         files = list(Path("./standard-ebooks-selection/").glob("*.txt"))
+
+    if text_dir is not None:
+        files = (
+            [text_dir / name for name in all_metadata["filename"]]
+            if all_metadata is not None
+            else sorted(text_dir.glob("*.txt"))
+        )
 
     for file in files:
         title = file.stem
@@ -260,6 +269,7 @@ def create_corpus_core(
                 doc = doc[:chunks]
 
             docs.extend(doc)
+            chunk_indices.extend(range(len(doc)))
             labels.extend([title] * len(doc))
             filenames.extend([file.name] * len(doc))
             if all_metadata is None:
@@ -279,20 +289,24 @@ def create_corpus_core(
     # min-size filtering
     if language == "Japanese":
         filtered = [
-            (d, lab, fn, auth)
-            for d, lab, fn, auth in zip(docs, labels, filenames, authors)
+            (d, lab, fn, auth, chunk)
+            for d, lab, fn, auth, chunk in zip(
+                docs, labels, filenames, authors, chunk_indices
+            )
             if len(tokenizer.tokenize(d)) >= min_chunksize
         ]
     else:
         filtered = [
-            (d, lab, fn, auth)
-            for d, lab, fn, auth in zip(docs, labels, filenames, authors)
+            (d, lab, fn, auth, chunk)
+            for d, lab, fn, auth, chunk in zip(
+                docs, labels, filenames, authors, chunk_indices
+            )
             if len(d.split(" ")) >= min_chunksize
         ]
     if filtered:
-        docs, labels, filenames, authors = map(list, zip(*filtered))
+        docs, labels, filenames, authors, chunk_indices = map(list, zip(*filtered))
     else:
-        docs, labels, filenames, authors = [], [], [], []
+        docs, labels, filenames, authors, chunk_indices = [], [], [], [], []
 
     base = pl.DataFrame(
         {
@@ -301,14 +315,18 @@ def create_corpus_core(
             "filename": filenames,
             "length": [len(d) for d in docs],
             "docid": range(len(docs)),
+            "chunk_index": chunk_indices,
         }
     )
 
     if all_metadata is not None and not all_metadata.is_empty():
-        if language == "Japanese":
-            meta = all_metadata.select("filename", "title", "genre", "year")
-        else:
-            meta = all_metadata.select("filename", "title", "genre")
+        meta = all_metadata.select(
+            [
+                column
+                for column in all_metadata.columns
+                if column == "filename" or column not in base.columns
+            ]
+        )
         metadata = base.join(meta, on="filename", how="left")
     else:
         metadata = base.with_columns(

@@ -58,6 +58,7 @@ from topic_modeling_streamlit.security import (
     validate_text,
     validate_upload,
 )
+from topic_modeling_streamlit.soranoha import SORANOHA_DIR, load_soranoha_corpus
 from topic_modeling_streamlit.streamlit_caches import find_topics as find_topics_cached
 from topic_modeling_streamlit.streamlit_caches import (
     topics_per_class,
@@ -609,13 +610,31 @@ Running on {socket.gethostname()}
 )
 
 
-all_metadata = get_metadata_df(st.session_state["language"], ui_warn=True)
+corpus_identity = None
+if st.session_state["language"] == "Japanese" and SORANOHA_DIR.exists():
+    try:
+        all_metadata, corpus_identity = load_soranoha_corpus()
+    except ValueError as error:
+        st.error(str(error))
+        st.stop()
+    st.caption(
+        f"Soranoha: {all_metadata.height} works · release {all_metadata['release'][0]}"
+    )
+    st.caption(
+        "NDC is bibliographic classification. The inherited high/low selection labels are recorded separately."
+    )
+else:
+    all_metadata = get_metadata_df(st.session_state["language"], ui_warn=True)
 
 # Ensure current UI options (sidebar *_option values) are applied before corpus creation:
 apply_ui_options(st.session_state, reload=False)
 
 if st.session_state["language"] == "Japanese":
-    text_dir = Path("./Aozora-Bunko-Fiction-Selection-2022-05-30/Plain/")
+    text_dir = (
+        SORANOHA_DIR / "texts"
+        if corpus_identity
+        else Path("./Aozora-Bunko-Fiction-Selection-2022-05-30/Plain/")
+    )
     if not text_dir.exists():
         st.error(
             "Missing Aozora texts directory: Aozora-Bunko-Fiction-Selection-2022-05-30/Plain/\n"
@@ -643,6 +662,7 @@ def create_corpus(
     dictionary_type: str,
     source_revision: tuple[tuple[str, int, int], ...],
     tokenizer_version: tuple[str, ...],
+    text_dir: Path | None,
 ) -> tuple[list[str], pl.DataFrame]:
     """
     Cached wrapper around data_lib.create_corpus_core. Keeps Streamlit cache and UI intact.
@@ -657,6 +677,7 @@ def create_corpus(
         tokenizer_type,
         dictionary_type,
         tokenizer_factory=lambda **kw: LanguageProcessor(**kw),
+        text_dir=text_dir,
     )
 
 
@@ -678,6 +699,7 @@ try:
         tokenizer_revision(
             st.session_state["tokenizer_type"], st.session_state["dictionary_type"]
         ),
+        text_dir if corpus_identity else None,
     )
 except ValueError as e:
     st.error(f"Unable to build corpus: {e}")
@@ -759,6 +781,7 @@ if (
     st.session_state.get("reload")
     or "topic_model" not in st.session_state
     or st.session_state["topic_model"].nr_topics != st.session_state.nr_topics
+    or st.session_state.get("model_corpus_identity") != corpus_identity
 ):
     # Apply all current UI options and mark for reload
     apply_ui_options(st.session_state, reload=True)
@@ -784,6 +807,7 @@ if (
                     "dtype": torch.bfloat16,
                     "attn_implementation": "sdpa",
                 },
+                corpus_identity=corpus_identity,
             )
         )
     except RetryError:
@@ -804,6 +828,7 @@ if (
             "reduced_embeddings": reduced_embeddings,
             "topics": topics,
             "probs": probs,
+            "model_corpus_identity": corpus_identity,
         }
     )
     st.session_state["reload"] = False
@@ -1652,7 +1677,19 @@ elif selected_tab == "Label Management":
 publication_topics = topic_info_with_custom_names(
     topic_model.get_topic_info(), topic_model.custom_labels_
 )[["Topic", "Count", "CustomName"]]
-publication_downloads = {"topics": csv_bytes(publication_topics)}
+document_topics = metadata.to_pandas()
+document_topics["topic"] = topics
+document_topics["text"] = docs
+publication_downloads = {
+    "topics": csv_bytes(publication_topics),
+    "documents": csv_bytes(document_topics),
+}
+st.download_button(
+    "Download passages, topics and sources",
+    publication_downloads["documents"],
+    file_name="bertopic-documents.csv",
+    mime="text/csv",
+)
 publish_button(
     "bertopic",
     xxhash.xxh3_64_hexdigest(str(topic_model_path).encode()),

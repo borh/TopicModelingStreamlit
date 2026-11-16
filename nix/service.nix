@@ -51,6 +51,7 @@ let
     ReadWritePaths = [ state ];
     BindReadOnlyPaths = map (corpus: "-${cfg.corpusDir}/${corpus}:${state}/${corpus}") [
       "Aozora-Bunko-Fiction-Selection-2022-05-30"
+      "soranoha-selection"
       "standard-ebooks-selection"
     ];
   };
@@ -99,7 +100,7 @@ in
     corpusDir = lib.mkOption {
       type = lib.types.str;
       default = "/data/topic-modeling";
-      description = "Directory containing the Aozora and Standard Ebooks corpus directories.";
+      description = "Directory containing soranoha-selection, Aozora and Standard Ebooks corpora.";
     };
     publicAccess = lib.mkEnableOption "campus-only computation behind a proxy that overwrites X-Topic-Client-IP";
     gensim.enable = lib.mkEnableOption "the Gensim app on port 3332";

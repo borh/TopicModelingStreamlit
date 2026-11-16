@@ -1259,6 +1259,7 @@ def load_and_persist_model(
     probs: np.ndarray | None = None,
     device: str = "cpu",
     model_kwargs: dict[str, Any] | None = None,
+    corpus_identity: str | None = None,
 ) -> tuple[Path, BERTopic, np.ndarray, np.ndarray, list[int], np.ndarray]:
     """Publish a completed cache only after all model files have been saved."""
     require_compute_access()
@@ -1287,6 +1288,7 @@ def load_and_persist_model(
                 tokenizer_features,
                 tokenizer_pos_filter,
                 surface_filter,
+                *((corpus_identity,) if corpus_identity is not None else ()),
             ),
             pickle.HIGHEST_PROTOCOL,
         )
