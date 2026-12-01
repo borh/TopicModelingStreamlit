@@ -156,9 +156,9 @@ def test_dictionary_revision_invalidates_persisted_model(model_cache, monkeypatc
 
 def test_corpus_identity_separates_saved_models_for_identical_passages(model_cache):
     load, _, computations = model_cache
-    first = load(corpus_identity='soranoha-release-a')
-    same = load(corpus_identity='soranoha-release-a')
-    other = load(corpus_identity='soranoha-release-b')
+    first = load(corpus_identity="soranoha-release-a")
+    same = load(corpus_identity="soranoha-release-a")
+    other = load(corpus_identity="soranoha-release-b")
     assert first[0] == same[0]
     assert first[0] != other[0]
     assert len(computations) == 2
