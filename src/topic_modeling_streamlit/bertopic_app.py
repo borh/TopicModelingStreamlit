@@ -544,7 +544,7 @@ The same seed and settings give the same topics. Change only the seed to see how
             value=0.9,
             step=0.05,
             key="max_df_option",
-            help="Ignore tokens that appear in more than this fraction of documents.",
+            help="Ignore tokens that appear in more than this fraction of topics. Topic words are computed from one joined document per topic, so 1.0 keeps every token.",
         )
 
         st.divider()
