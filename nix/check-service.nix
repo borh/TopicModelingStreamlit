@@ -41,6 +41,13 @@ assert bertopic.environment.CUDA_VISIBLE_DEVICES == "GPU-test";
 assert bertopic.environment.HF_HOME == "/var/lib/topic-modeling/huggingface";
 assert bertopic.serviceConfig.WorkingDirectory == "/var/lib/topic-modeling";
 assert bertopic.serviceConfig.ProtectHome;
+assert
+  map (bind: lib.last (lib.splitString ":" bind)) bertopic.serviceConfig.BindReadOnlyPaths == [
+    "/var/lib/topic-modeling/Aozora-Bunko-Fiction-Selection-2022-05-30"
+    "/var/lib/topic-modeling/soranoha-selection"
+    "/var/lib/topic-modeling/standard-ebooks-selection"
+  ];
+assert lib.all (lib.hasPrefix "${builtins.storeDir}/") bertopic.serviceConfig.BindReadOnlyPaths;
 assert bertopic.environment.TOPIC_MODELING_PUBLIC == "1";
 assert bertopic.serviceConfig.MemoryMax == "12G";
 assert bertopic.serviceConfig.CPUQuota == "200%";

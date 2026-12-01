@@ -27,8 +27,9 @@ in
 {
   inherit brotli pillow pyarrow;
   wheelhouse = pkgs.runCommand "topic-modeling-brotli-fixed-wheels" { } ''
-    mkdir -p $out
+    mkdir -p $out/nix-support
     cp ${pillow.dist}/*.whl $out/
     cp ${pyarrow.dist}/*.whl $out/
+    echo ${pillow} ${pyarrow} > $out/nix-support/runtime-libraries
   '';
 }

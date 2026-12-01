@@ -41,6 +41,9 @@
         (import ./nix/check-brotli-patches.nix {
           pkgs = import nixpkgs { system = "x86_64-linux"; };
         }).check;
+      checks.x86_64-linux.wheelhouse-closure = import ./nix/check-wheelhouse-closure.nix {
+        pkgs = import nixpkgs { system = "x86_64-linux"; };
+      };
       checks.x86_64-linux.public-proxy = import ./nix/check-public-proxy.nix {
         pkgs = import nixpkgs { system = "x86_64-linux"; };
       };

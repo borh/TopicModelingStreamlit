@@ -9,6 +9,7 @@ let
   cfg = config.services.topic-modeling;
   runtime = import ./runtime.nix { inherit pkgs; };
   brotliFix = import ./brotli-fix.nix { inherit pkgs; };
+  corpora = import ./corpora.nix { inherit pkgs; };
   state = "/var/lib/topic-modeling";
   environment =
     runtime.environment
@@ -50,11 +51,7 @@ let
     ProtectHome = true;
     ProtectSystem = "strict";
     ReadWritePaths = [ state ];
-    BindReadOnlyPaths = map (corpus: "-${cfg.corpusDir}/${corpus}:${state}/${corpus}") [
-      "Aozora-Bunko-Fiction-Selection-2022-05-30"
-      "soranoha-selection"
-      "standard-ebooks-selection"
-    ];
+    BindReadOnlyPaths = lib.mapAttrsToList (name: corpus: "${corpus}:${state}/${name}") corpora;
   };
   fullApps = {
     bertopic = {
@@ -82,6 +79,11 @@ let
     );
 in
 {
+  imports = [
+    (lib.mkRemovedOptionModule [ "services" "topic-modeling" "corpusDir" ]
+      "The corpora are fetched by hash from https://nlp.lang.osaka-u.ac.jp/dh/b/materials/ (nix/corpora.nix); remove corpusDir."
+    )
+  ];
   options.services.topic-modeling = {
     enable = lib.mkEnableOption "the topic modeling Streamlit service";
     accelerator = lib.mkOption {
@@ -97,11 +99,6 @@ in
       type = lib.types.str;
       default = "0";
       description = "Physical GPU index or UUID exposed to the service.";
-    };
-    corpusDir = lib.mkOption {
-      type = lib.types.str;
-      default = "/data/topic-modeling";
-      description = "Directory containing soranoha-selection, Aozora and Standard Ebooks corpora.";
     };
     publicAccess = lib.mkEnableOption "campus-only computation behind a proxy that overwrites X-Topic-Client-IP";
     gensim.enable = lib.mkEnableOption "the Gensim app on port 3332";
