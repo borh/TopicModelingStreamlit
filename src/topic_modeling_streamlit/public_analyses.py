@@ -62,12 +62,19 @@ def public_view(app: str) -> None:
         f"{'BERTopic' if app == 'bertopic' else 'Gensim (LDA)'} — published analyses"
     )
     st.info(
-        "Full access is available from university addresses (133.1.0.0/16). Published analyses and downloads are available here."
+        "To fit your own topic model, open this page from the university network "
+        "(133.1.0.0/16), for example on a campus lab computer. "
+        "From other networks, this page shows only published analyses.\n\n"
+        "自分でトピックモデルを計算するには、学内ネットワーク（133.1.0.0/16）"
+        "からこのページを開いてください（学内の演習室のパソコンなど）。"
+        "学外からは公開済みの分析だけを表示します。"
     )
     directory = Path("published") / app
     paths = sorted(directory.glob("*.json"), key=lambda path: path.name)[:MAX_ANALYSES]
     if not paths:
-        st.info("No analyses have been published yet.")
+        st.info(
+            "No analyses have been published yet. / 公開済みの分析はまだありません。"
+        )
         st.stop()
     selected = st.selectbox("Saved analysis", paths, format_func=lambda path: path.stem)
     try:
