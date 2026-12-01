@@ -38,8 +38,6 @@ in
   })
 ) dictionaries)
 // {
-  # The UniDic-CWJ dictionary that `ling dictionary install` writes, unpacked: lingrep maps
-  # an unpacked .dic in place, but copies a .dic.zst into ~/.cache/vibrato-rkyv (1.31 GB).
   unidic-cwj-vibrato = pkgs.stdenv.mkDerivation {
     pname = "unidic-cwj-vibrato";
     version = "202512";
