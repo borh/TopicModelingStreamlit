@@ -99,8 +99,37 @@ def test_publishing_is_explicit_bounded_and_atomic(tmp_path, monkeypatch):
     assert path.read_bytes() == original
 
 
-def test_eight_requests_are_admitted_and_ninth_retries(tmp_path, monkeypatch):
+def test_ninth_request_waits_for_a_free_slot(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    admitted = Barrier(9)
+    release = Event()
+    running = 0
+    peak = 0
+
+    def compute(user):
+        nonlocal running, peak
+        with cache_locks.model_cache_lock(tmp_path / f"{user}.lock"):
+            running += 1
+            peak = max(peak, running)
+            if user < 8:
+                admitted.wait(timeout=5)
+                assert release.wait(timeout=5)
+            running -= 1
+        return user
+
+    with ThreadPoolExecutor(max_workers=9) as pool:
+        futures = [pool.submit(compute, user) for user in range(8)]
+        admitted.wait(timeout=5)
+        ninth = pool.submit(compute, 8)
+        assert not ninth.done()
+        release.set()
+        assert [f.result(timeout=5) for f in [*futures, ninth]] == list(range(9))
+    assert peak == 8
+
+
+def test_ninth_request_is_refused_after_the_wait(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cache_locks, "SLOT_WAIT_SECONDS", 0.1)
     admitted = Barrier(9)
     release = Event()
 

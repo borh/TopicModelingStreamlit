@@ -10,13 +10,14 @@ from topic_modeling_streamlit.security import require_compute_access
 
 _slots = BoundedSemaphore(8)
 _request = local()
+SLOT_WAIT_SECONDS = 300
 
 
 @contextmanager
 def _admission() -> Iterator[None]:
     require_compute_access()
     depth = getattr(_request, "depth", 0)
-    if depth == 0 and not _slots.acquire(blocking=False):
+    if depth == 0 and not _slots.acquire(timeout=SLOT_WAIT_SECONDS):
         raise ValueError(
             "All eight computation slots are occupied. Please retry shortly."
         )

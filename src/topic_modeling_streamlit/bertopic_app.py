@@ -810,8 +810,17 @@ if (
     apply_ui_options(st.session_state, reload=True)
 
     try:
-        topic_model_path, topic_model, embeddings, reduced_embeddings, topics, probs = (
-            load_and_persist_model(
+        with st.spinner(
+            "Fitting the topic model. When several people compute at once, runs take turns."
+        ):
+            (
+                topic_model_path,
+                topic_model,
+                embeddings,
+                reduced_embeddings,
+                topics,
+                probs,
+            ) = load_and_persist_model(
                 docs,
                 st.session_state["language"],
                 st.session_state.embedding_model,
@@ -834,7 +843,6 @@ if (
                 min_cluster_size=st.session_state.min_cluster_size,
                 umap_random_state=st.session_state.umap_random_state,
             )
-        )
     except RetryError:
         st.error(
             "Rate limit exceeded for the selected LLM provider. "
