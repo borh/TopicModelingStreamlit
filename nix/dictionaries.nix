@@ -15,7 +15,7 @@ let
     };
   };
 in
-pkgs.lib.mapAttrs (
+(pkgs.lib.mapAttrs (
   name: dictionary:
   pkgs.${name} or (pkgs.stdenv.mkDerivation {
     pname = name;
@@ -36,4 +36,24 @@ pkgs.lib.mapAttrs (
       runHook postInstall
     '';
   })
-) dictionaries
+) dictionaries)
+// {
+  # The UniDic-CWJ dictionary that `ling dictionary install` writes, unpacked: lingrep maps
+  # an unpacked .dic in place, but copies a .dic.zst into ~/.cache/vibrato-rkyv (1.31 GB).
+  unidic-cwj-vibrato = pkgs.stdenv.mkDerivation {
+    pname = "unidic-cwj-vibrato";
+    version = "202512";
+    src = pkgs.fetchurl {
+      url = "https://github.com/borh/lingrep/releases/download/unidic-202512/unidic-cwj-202512.dic.zst";
+      hash = "sha256-lBmNq0SkSZzWNC9ZyfEVoY1dLCYuFCZbbOhGmHgOL0o=";
+    };
+    nativeBuildInputs = [ pkgs.zstd ];
+    dontUnpack = true;
+    installPhase = ''
+      runHook preInstall
+      install -d $out/share/vibrato
+      zstd -q -d $src -o $out/share/vibrato/unidic-cwj-202512.dic
+      runHook postInstall
+    '';
+  };
+}

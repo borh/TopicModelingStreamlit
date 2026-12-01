@@ -20,6 +20,7 @@ dependencies = [
     "ipython>=9.4.0",
     "ja-core-news-sm",
     "jaconv>=0.4.0",
+    "lingrep>=0.11.0",
     "litellm>=1.74.7",
     "matplotlib>=3.10.3",
     "numpy>=1.26.4",
@@ -92,6 +93,7 @@ doctest_optionflags = "NORMALIZE_WHITESPACE IGNORE_EXCEPTION_DETAIL"
 
 [tool.uv]
 exclude-newer = "P3D"
+exclude-newer-package = { lingrep = "2026-12-01T00:00:00Z" }
 environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
     "sys_platform == 'darwin' and platform_machine == 'arm64'",

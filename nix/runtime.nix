@@ -5,6 +5,7 @@ let
     MECAB_DICDIR_CWJ = "${dictionaries.unidic-cwj}/share/mecab/dic/unidic-cwj";
     MECAB_DICDIR_CSJ = "${dictionaries.unidic-csj}/share/mecab/dic/unidic-csj";
     MECAB_DICDIR_NOVEL = "${dictionaries.unidic-novel}/share/mecab/dic/unidic-novel";
+    LINGREP_DICTIONARY_PATH = "${dictionaries.unidic-cwj-vibrato}/share/vibrato/unidic-cwj-202512.dic";
   }
   // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
     LD_LIBRARY_PATH =

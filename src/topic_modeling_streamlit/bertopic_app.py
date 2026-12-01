@@ -27,6 +27,7 @@ from tenacity import (
 
 from topic_modeling_streamlit.data_lib import create_corpus_core
 from topic_modeling_streamlit.nlp_utils import (
+    UD_POS_TAGS,
     LanguageProcessor,
     apply_first_aspect_labels_core,
     ensure_aspect_core,
@@ -387,6 +388,7 @@ The same seed and settings give the same topics. Change only the seed to see how
                 ],
                 "spaCy": ["ja_core_news_sm"],
                 "Juman++": ["Jumandict"],
+                "lingrep": ["UniDic-CWJ-vibrato"],
             }
         else:
             tokenizer_dictionary_options = {
@@ -407,6 +409,7 @@ The same seed and settings give the same topics. Change only the seed to see how
 - **Sudachi**: Highly customizable with A/B/C split modes for different granularities (A is euqivalent to Short Unit Words, and C similar to Long Unit Words in UniDic)
 - **spaCy**: Mostly equivalent with Sudachi, but using a smaller dictionary
 - **Juman++**: Different POS hierarchy and token sizes ("である" is one token)
+- **lingrep**: UniDic-CWJ through Vibrato, with Universal Dependencies POS tags (NOUN, VERB, AUX…), as in the DH B course data
 
 **Dictionary selection impacts:**
 - Vocabulary coverage (OOV handling)
@@ -433,7 +436,11 @@ The same seed and settings give the same topics. Change only the seed to see how
         # Decide which POS tags can be removed
         if lang == "Japanese":
             dict_type = st.session_state.get("dictionary_type", "")
-            if dict_type == "Jumandict":
+            if st.session_state.get("tokenizer_dictionary_option", "").startswith(
+                "lingrep/"
+            ):
+                pos_choices = UD_POS_TAGS
+            elif dict_type == "Jumandict":
                 # Juman++ specific tags
                 pos_choices = [
                     "名詞",
@@ -473,26 +480,7 @@ The same seed and settings give the same topics. Change only the seed to see how
                     "空白",
                 ]
         else:
-            # English POS tags
-            pos_choices = [
-                "ADJ",
-                "ADP",
-                "PUNCT",
-                "ADV",
-                "AUX",
-                "SYM",
-                "INTJ",
-                "CCONJ",
-                "X",
-                "NOUN",
-                "DET",
-                "PROPN",
-                "NUM",
-                "VERB",
-                "PART",
-                "PRON",
-                "SCONJ",
-            ]
+            pos_choices = UD_POS_TAGS
         settings.multiselect(
             "Remove POS tags",
             pos_choices,

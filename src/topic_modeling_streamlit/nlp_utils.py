@@ -9,6 +9,7 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
+import lingrep
 import litellm.exceptions
 import numpy as np
 import pandas as pd
@@ -641,6 +642,11 @@ class JumanppDictionary(Dictionary):
         super().__init__(name)
 
 
+class LingrepDictionary(Dictionary):
+    def __init__(self, name: str):
+        super().__init__(name)
+
+
 WHITESPACE_RX: re.Pattern = re.compile(r"^\s*$")
 
 
@@ -810,16 +816,77 @@ class JumanppTokenizer(Tokenizer):
         ]
 
 
+UD_POS_TAGS = [
+    "ADJ",
+    "ADP",
+    "PUNCT",
+    "ADV",
+    "AUX",
+    "SYM",
+    "INTJ",
+    "CCONJ",
+    "X",
+    "NOUN",
+    "DET",
+    "PROPN",
+    "NUM",
+    "VERB",
+    "PART",
+    "PRON",
+    "SCONJ",
+]
+
+
+class LingrepTokenizer(Tokenizer):
+    """UniDic analysis through lingrep (Vibrato); pos1 and the POS filter use Universal Dependencies tags."""
+
+    def __init__(
+        self,
+        dictionary: LingrepDictionary,
+        segmenter: pysbd.Segmenter,
+        features: list[str] | None,
+        pos_filter: set[str] | None,
+        whitespace_rx: re.Pattern = WHITESPACE_RX,
+    ):
+        super().__init__(dictionary, segmenter, features, pos_filter, whitespace_rx)
+        self.model = lingrep.Tokenizer(dictionary.name)
+
+    def get_features(self, t) -> str:
+        if not self.features:
+            return t.surface
+
+        mapping = {
+            "orth": lambda t: t.surface,
+            "pos1": lambda t: t.upos,
+            "lemma": lambda t: t.lemma or t.surface,
+        }
+        return "/".join(mapping[feature](t) for feature in self.features)
+
+    def tokenize(self, s: str) -> list[str]:
+        sentences = self.model.analyze_pipe(
+            self.segmenter.segment(s), attributes=["surface", "lemma", "upos"]
+        )
+        return [
+            self.get_features(t)
+            for sentence in sentences
+            for t in sentence
+            if not self.whitespace_rx.match(t.surface)
+            and not (self.pos_filter and t.upos in self.pos_filter)
+        ]
+
+
 TOKENIZER_MAP = {
     "spaCy": SpacyTokenizer,
     "MeCab": FugashiTokenizer,
     "Sudachi": SudachipyTokenizer,
     "Juman++": JumanppTokenizer,
+    "lingrep": LingrepTokenizer,
 }
 
 MECAB_DICDIR_CWJ = os.environ.get("MECAB_DICDIR_CWJ")
 MECAB_DICDIR_CSJ = os.environ.get("MECAB_DICDIR_CSJ")
 MECAB_DICDIR_NOVEL = os.environ.get("MECAB_DICDIR_NOVEL")
+LINGREP_DICTIONARY_PATH = os.environ.get("LINGREP_DICTIONARY_PATH")
 
 DICTIONARY_MAP = {
     "近現代口語小説UniDic": FugashiDictionary(
@@ -836,6 +903,7 @@ DICTIONARY_MAP = {
     "SudachiDict-full/C": SudachipyDictionary("SudachiDict-full/C"),
     "ja_core_news_sm": SpacyDictionary("ja_core_news_sm"),
     "Jumandict": JumanppDictionary(""),
+    "UniDic-CWJ-vibrato": LingrepDictionary(LINGREP_DICTIONARY_PATH or ""),
     "en_core_web_sm": SpacyDictionary("en_core_web_sm"),
     "en_core_web_trf": SpacyDictionary("en_core_web_trf"),
 }
@@ -849,6 +917,7 @@ def tokenizer_revision(tokenizer_type: str, dictionary_type: str) -> tuple[str, 
         "Sudachi": ("sudachipy", "sudachidict-full"),
         "spaCy": ("spacy", dictionary_type),
         "Juman++": ("rhoknp",),
+        "lingrep": ("lingrep",),
     }[tokenizer_type]
     if tokenizer_type == "spaCy" and dictionary_type == "ja_core_news_sm":
         packages += ("sudachipy", "sudachidict-core")
@@ -861,6 +930,9 @@ def tokenizer_revision(tokenizer_type: str, dictionary_type: str) -> tuple[str, 
             if path.is_file():
                 stat = path.stat()
                 revision.append(f"{name}:{stat.st_size}:{stat.st_mtime_ns}")
+    if tokenizer_type == "lingrep" and Path(dictionary.name).is_file():
+        stat = Path(dictionary.name).stat()
+        revision.append(f"{stat.st_size}:{stat.st_mtime_ns}")
     return tuple(revision)
 
 
@@ -958,6 +1030,7 @@ class LanguageProcessor:
                     SudachipyTokenizer,
                     SpacyTokenizer,
                     JumanppTokenizer,
+                    LingrepTokenizer,
                 ),
             )
             assert isinstance(
@@ -967,6 +1040,7 @@ class LanguageProcessor:
                     SudachipyDictionary,
                     SpacyDictionary,
                     JumanppDictionary,
+                    LingrepDictionary,
                 ),
             )
 

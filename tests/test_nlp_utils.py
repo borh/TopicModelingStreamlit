@@ -2,6 +2,7 @@ import pickle
 
 import numpy as np
 import polars as pl
+import pytest
 
 from topic_modeling_streamlit import nlp_utils
 from topic_modeling_streamlit.nlp_utils import stratified_weighted_document_sampling
@@ -245,3 +246,33 @@ def test_preset_embedding_models_are_offered_and_pinned():
         name = preset["embedding_model_option"]
         assert name in nlp_utils.get_embedding_model_options(preset["language_option"])
         model_identity(name)
+
+
+@pytest.mark.skipif(
+    not nlp_utils.LINGREP_DICTIONARY_PATH, reason="LINGREP_DICTIONARY_PATH is unset"
+)
+def test_class9_preset_keeps_noun_verb_and_adjective_lemmas():
+    from topic_modeling_streamlit.presets import PRESETS
+
+    preset = PRESETS["DH B 授業9 / Class 9 (Ruri v3 130M, content-word lemmas)"]
+    tokenizer_type, dictionary_type = preset["tokenizer_dictionary_option"].split(
+        "/", 1
+    )
+    processor = nlp_utils.LanguageProcessor(
+        tokenizer_type=tokenizer_type,
+        dictionary_type=dictionary_type,
+        features=preset["tokenizer_features_option"],
+        pos_filter=set(preset["tokenizer_pos_filter_option"]),
+    )
+
+    # 二 is NUM; 居る, けり and みる are AUX.
+    text = "本を二冊読んで居る。世がいやになりにけり。山に登ってみた。"
+    assert processor.tokenizer.tokenize(text) == [
+        "本",
+        "冊",
+        "読む",
+        "世",
+        "嫌",
+        "山",
+        "上る",
+    ]

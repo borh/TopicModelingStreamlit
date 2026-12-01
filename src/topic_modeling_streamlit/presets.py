@@ -1,6 +1,6 @@
 from typing import Any
 
-from topic_modeling_streamlit.nlp_utils import get_default_prompt
+from topic_modeling_streamlit.nlp_utils import UD_POS_TAGS, get_default_prompt
 
 PRESETS: dict[str, dict[str, Any]] = {
     "DH B 授業9 / Class 9 (Ruri v3 130M, content-word lemmas)": {
@@ -10,19 +10,10 @@ PRESETS: dict[str, dict[str, Any]] = {
         "nr_topics_option": 0,
         "min_cluster_size_option": 10,
         "umap_random_state_option": 1,
-        "tokenizer_dictionary_option": "MeCab/近現代口語小説UniDic",
+        "tokenizer_dictionary_option": "lingrep/UniDic-CWJ-vibrato",
         "tokenizer_features_option": ["lemma"],
         "tokenizer_pos_filter_option": [
-            "代名詞",
-            "連体詞",
-            "副詞",
-            "接続詞",
-            "感動詞",
-            "助動詞",
-            "助詞",
-            "記号",
-            "補助記号",
-            "空白",
+            tag for tag in UD_POS_TAGS if tag not in {"NOUN", "VERB", "ADJ"}
         ],
         "surface_filter_option": "",
         "ngram_range_option": (1, 1),
