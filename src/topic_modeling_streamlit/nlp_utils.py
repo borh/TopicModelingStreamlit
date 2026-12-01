@@ -31,6 +31,7 @@ from litellm.exceptions import RateLimitError, ServiceUnavailableError
 from sklearn.feature_extraction.text import CountVectorizer
 from tenacity import retry, retry_if_exception_type, stop_after_delay, wait_exponential
 from transformers.pipelines import Pipeline
+from umap import UMAP
 
 from topic_modeling_streamlit.cache_locks import (
     device_compute_lock,
@@ -1101,6 +1102,8 @@ def calculate_model(
     device: str,
     language: str,
     model_kwargs: dict[str, Any] | None = None,
+    min_cluster_size: int = 10,
+    umap_random_state: int = 1,
 ) -> tuple[BERTopic, np.ndarray, np.ndarray, list[int], np.ndarray]:
     """
     Create and fit a new BERTopic model with specified configuration.
@@ -1119,6 +1122,8 @@ def calculate_model(
         device: Compute device specification.
         language: Document language for LLM prompts.
         model_kwargs: Optional model configuration (dtype, attention).
+        min_cluster_size: HDBSCAN minimum cluster size (BERTopic's min_topic_size).
+        umap_random_state: Seed for BERTopic's default 5-dimensional UMAP.
 
     Returns:
         Tuple of:
@@ -1182,9 +1187,17 @@ def calculate_model(
             representation_model=representation_models
             if representation_model
             else None,
+            umap_model=UMAP(
+                n_neighbors=15,
+                n_components=5,
+                min_dist=0.0,
+                metric="cosine",
+                random_state=umap_random_state,
+            ),
             verbose=True,
             calculate_probabilities=True,
             nr_topics=nr_topics,
+            min_topic_size=min_cluster_size,
         )
 
     with log_time(
@@ -1261,6 +1274,8 @@ def load_and_persist_model(
     device: str = "cpu",
     model_kwargs: dict[str, Any] | None = None,
     corpus_identity: str | None = None,
+    min_cluster_size: int = 10,
+    umap_random_state: int = 1,
 ) -> tuple[Path, BERTopic, np.ndarray, np.ndarray, list[int], np.ndarray]:
     """Publish a completed cache only after all model files have been saved."""
     require_compute_access()
@@ -1273,7 +1288,7 @@ def load_and_persist_model(
     settings_hash = xxhash.xxh3_64_hexdigest(
         pickle.dumps(
             (
-                3,
+                4,
                 language,
                 model_identity(embedding_model),
                 tuple(representation_model)
@@ -1289,6 +1304,8 @@ def load_and_persist_model(
                 tokenizer_features,
                 tokenizer_pos_filter,
                 surface_filter,
+                min_cluster_size,
+                umap_random_state,
                 *((corpus_identity,) if corpus_identity is not None else ()),
             ),
             pickle.HIGHEST_PROTOCOL,
@@ -1392,6 +1409,8 @@ def load_and_persist_model(
                         device,
                         language,
                         model_kwargs=model_kwargs,
+                        min_cluster_size=min_cluster_size,
+                        umap_random_state=umap_random_state,
                     )
                 )
 

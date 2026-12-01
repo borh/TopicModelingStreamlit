@@ -186,3 +186,52 @@ def test_token_filter_rejects_invalid_or_expensive_patterns(monkeypatch):
     processor = nlp_utils.LanguageProcessor(**settings, surface_filter="(a|aa)+$")
     with pytest.raises(ValueError, match="took too long"):
         processor.tokenizer.tokenize("a" * 40 + "!")
+
+
+def test_japanese_topic_words_and_clustering_settings_reach_bertopic(monkeypatch):
+    from types import SimpleNamespace
+
+    from sklearn.feature_extraction.text import CountVectorizer
+
+    vocabularies = [["猫", "犬", "鳥"], ["海", "船", "波"], ["山", "川", "森"]]
+    docs = [" ".join(words) for words in vocabularies for _ in range(20)]
+    rng = np.random.default_rng(0)
+    centres = np.eye(3, 8) * 10
+    embeddings = np.vstack(
+        [centre + rng.normal(scale=0.1, size=(20, 8)) for centre in centres]
+    )
+
+    class Embeddings:
+        def encode(self, docs, **kwargs):
+            return embeddings
+
+    monkeypatch.setattr(nlp_utils, "load_embedding_model", lambda *args: Embeddings())
+    monkeypatch.setattr(
+        nlp_utils,
+        "get_umap_model",
+        lambda device: SimpleNamespace(fit_transform=lambda values: values[:, :2]),
+    )
+    vectorizer = CountVectorizer(
+        tokenizer=str.split, token_pattern=None, lowercase=False
+    )
+    model, *_ = nlp_utils.calculate_model(
+        docs,
+        vectorizer,
+        "ruri-test",
+        [],
+        None,
+        0,
+        "cpu",
+        "Japanese",
+        min_cluster_size=7,
+        umap_random_state=3,
+    )
+
+    assert model.hdbscan_model.min_cluster_size == 7
+    assert model.umap_model.random_state == 3
+    topic_words = {
+        frozenset(word for word, _ in model.get_topic(topic) if word)
+        for topic in model.get_topics()
+        if topic != -1
+    }
+    assert topic_words == {frozenset(words) for words in vocabularies}

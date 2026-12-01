@@ -343,6 +343,29 @@ The embedding model transforms each document into a dense vector representation 
 - Topics are merged based on c-TF-IDF similarity, preserving the most distinctive topics
 - Reduction happens after initial clustering, so setting this too low may merge meaningful distinctions""",
         )
+        settings.number_input(
+            "Minimum cluster size (HDBSCAN)",
+            min_value=2,
+            max_value=1000,
+            value=10,
+            step=1,
+            key="min_cluster_size_option",
+            help="""Smallest group of documents that HDBSCAN keeps as a topic (BERTopic's `min_topic_size`, default 10).
+
+- **Smaller values**: more, smaller topics
+- **Larger values**: fewer, larger topics and usually more documents in the outlier topic -1""",
+        )
+        settings.number_input(
+            "UMAP random seed",
+            min_value=0,
+            max_value=2**31 - 1,
+            value=1,
+            step=1,
+            key="umap_random_state_option",
+            help="""Seed for the UMAP reduction (15 neighbours, 5 dimensions) that HDBSCAN clusters.
+
+The same seed and settings give the same topics. Change only the seed to see how much the topics vary between runs.""",
+        )
         device_choices = build_device_choices()
         settings.radio(
             "Hardware",
@@ -808,6 +831,8 @@ if (
                     "attn_implementation": "sdpa",
                 },
                 corpus_identity=corpus_identity,
+                min_cluster_size=st.session_state.min_cluster_size,
+                umap_random_state=st.session_state.umap_random_state,
             )
         )
     except RetryError:
