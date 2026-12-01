@@ -939,12 +939,21 @@ if not getattr(topic_model, "custom_labels_", None):
         topic_model.custom_labels_ = default_labels
         topic_model.set_topic_labels(default_labels)
 
-mc1, mc2, mc3, mc4, mc5 = st.columns(5)
+mc1, mc2, mc3, mc4, mc5, mc6 = st.columns(6)
 mc1.metric("Works", value=metadata.select(pl.col("title")).n_unique())
 mc2.metric("Docs", value=len(docs))
 mc3.metric("Authors", value=len(authors))
 mc4.metric("Genres", value=metadata.select(pl.col("genre")).n_unique())
-mc5.metric("Topics", value=len(topic_model.topic_sizes_))
+mc5.metric(
+    "Topics",
+    value=sum(topic != -1 for topic in topic_model.topic_sizes_),
+    help="Topics found by HDBSCAN, not counting the outlier topic -1.",
+)
+mc6.metric(
+    "Docs in topic -1",
+    value=topic_model.topic_sizes_.get(-1, 0),
+    help="Documents HDBSCAN left unassigned (outliers).",
+)
 
 model_creation_time = datetime.fromtimestamp(
     topic_model_path.stat().st_mtime, tz=UTC
@@ -954,6 +963,12 @@ st.sidebar.write(
     f"Model {topic_model_path} created on {model_creation_time:%Y-%m-%d %H:%M}"
 )
 
+if all(topic == -1 for topic in topic_model.topic_sizes_):
+    st.warning(
+        f"HDBSCAN found no topics: all {len(docs):,} documents are in the outlier "
+        "topic -1. Lower the minimum cluster size (HDBSCAN) and press Compute! again."
+    )
+    st.stop()
 
 if not st.session_state.applied_representation_model:
     st.markdown("## Topic word browser")

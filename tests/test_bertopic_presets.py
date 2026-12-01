@@ -77,13 +77,13 @@ def test_preset_full_computation(preset_name):
     # Wait for metrics to render (up to 5 seconds)
     start = time.time()
     while time.time() - start < 5:
-        if len(at.metric) >= 5:
+        if len(at.metric) >= 6:
             break
         time.sleep(0.1)  # Short pause between checks
         at.run()  # Refresh app state
 
     # Verify basic metrics are present
-    if len(at.metric) < 5:
+    if len(at.metric) < 6:
         # Enhanced diagnostics
         print(f"\n[DEBUG] Preset: {preset_name}")
         print(f"Metrics found: {len(at.metric)}")
@@ -128,8 +128,8 @@ def test_preset_full_computation(preset_name):
     if "topic_model" not in at.session_state:
         pytest.fail(f"Preset {preset_name} failed to create topic model")
 
-    assert len(at.metric) == 5, (
-        f"Preset {preset_name} should show 5 metrics. Found: {len(at.metric)}"
+    assert len(at.metric) == 6, (
+        f"Preset {preset_name} should show 6 metrics. Found: {len(at.metric)}"
     )
 
     # Verify we have documents

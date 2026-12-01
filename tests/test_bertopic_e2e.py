@@ -33,8 +33,8 @@ def test_end_to_end():
     # Simulate user pressing Compute!
     at.run()
 
-    # Five metrics (Works, Docs, Authors, Genres, Topics) should appear.
-    assert len(at.metric) == 5
+    # Six metrics (Works, Docs, Authors, Genres, Topics, Docs in topic -1) should appear.
+    assert len(at.metric) == 6
     # Docs must show that at least one chunk was processed.
     docs_metric = next(m for m in at.metric if m.label == "Docs")
     assert int(docs_metric.value) > 0
