@@ -208,6 +208,7 @@ def get_embedding_model_options(language: str) -> list[str]:
     if language == "Japanese":
         return [
             "cl-nagoya/ruri-v3-30m",
+            "cl-nagoya/ruri-v3-130m",
             "sbintuitions/sarashina-embedding-v1-1b",
             "StyleDistance/mstyledistance",
             "Qwen/Qwen3-Embedding-0.6B",

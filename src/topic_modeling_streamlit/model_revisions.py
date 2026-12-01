@@ -1,5 +1,6 @@
 MODEL_REVISIONS = {
     "cl-nagoya/ruri-v3-30m": "24899e5de370b56d179604a007c0d727bf144504",
+    "cl-nagoya/ruri-v3-130m": "e3114c6ee10dbab8b4b235fbc6dcf9dd4d5ac1a6",
     "sbintuitions/sarashina-embedding-v1-1b": "d060fcd8984075071e7fad81baff035cbb3b6c7e",
     "StyleDistance/mstyledistance": "d66ed25e48225a503b21a65bc804caf06c886f96",
     "Qwen/Qwen3-Embedding-0.6B": "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3",
