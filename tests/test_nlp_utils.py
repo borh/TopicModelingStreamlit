@@ -235,3 +235,13 @@ def test_japanese_topic_words_and_clustering_settings_reach_bertopic(monkeypatch
         if topic != -1
     }
     assert topic_words == {frozenset(words) for words in vocabularies}
+
+
+def test_preset_embedding_models_are_offered_and_pinned():
+    from topic_modeling_streamlit.model_revisions import model_identity
+    from topic_modeling_streamlit.presets import PRESETS
+
+    for preset in PRESETS.values():
+        name = preset["embedding_model_option"]
+        assert name in nlp_utils.get_embedding_model_options(preset["language_option"])
+        model_identity(name)

@@ -3,6 +3,34 @@ from typing import Any
 from topic_modeling_streamlit.nlp_utils import get_default_prompt
 
 PRESETS: dict[str, dict[str, Any]] = {
+    "DH B 授業9 / Class 9 (Ruri v3 130M, content-word lemmas)": {
+        "language_option": "Japanese",
+        "embedding_model_option": "cl-nagoya/ruri-v3-130m",
+        "representation_model_option": [],
+        "nr_topics_option": 0,
+        "min_cluster_size_option": 10,
+        "umap_random_state_option": 1,
+        "tokenizer_dictionary_option": "MeCab/近現代口語小説UniDic",
+        "tokenizer_features_option": ["lemma"],
+        "tokenizer_pos_filter_option": [
+            "代名詞",
+            "連体詞",
+            "副詞",
+            "接続詞",
+            "感動詞",
+            "助動詞",
+            "助詞",
+            "記号",
+            "補助記号",
+            "空白",
+        ],
+        "surface_filter_option": "",
+        "ngram_range_option": (1, 1),
+        "max_df_option": 1.0,
+        "chunksize_option": 500,
+        "min_chunksize_option": 100,
+        "chunks_option": 20,
+    },
     "Japanese (fast, no-LLM)": {
         "language_option": "Japanese",
         "embedding_model_option": "cl-nagoya/ruri-v3-30m",
