@@ -1,11 +1,13 @@
-import builtins
+import json
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from threading import Barrier
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from bertopic._bertopic import TopicMapper
+from bertopic.backend import BaseEmbedder
+from scipy.sparse import csr_matrix
+from sklearn.feature_extraction.text import CountVectorizer
 
 from topic_modeling_streamlit import nlp_utils
 
@@ -19,28 +21,23 @@ def model_cache(tmp_path, monkeypatch):
     class Processor:
         def __init__(self, **kwargs):
             processors.append(kwargs)
-            self.vectorizer = SimpleNamespace(vocabulary_={"kept": 0})
-
-    class Model:
-        def __init__(self):
-            self.vectorizer_model = Processor().vectorizer
-            self.topics_ = [0, 0]
-            self.probabilities_ = np.ones((2, 1))
-            self.topic_aspects_ = {"Main": {0: [("kept", 1.0)]}}
-            self.custom_labels_ = ["0: kept"]
-
-        def save(self, path, **kwargs):
-            assert kwargs["save_embedding_model"] is False
-            Path(path).mkdir(exist_ok=True)
-
-        def set_topic_labels(self, labels):
-            self.custom_labels_ = labels
+            self.vectorizer = CountVectorizer(vocabulary=kwargs.get("vocabulary"))
 
     computations = []
 
     def compute(*args, **kwargs):
         computations.append(args)
-        model = Model()
+        model = nlp_utils.BERTopic(vectorizer_model=args[1])
+        model.vectorizer_model.fit(["kept token"])
+        model.topics_ = [0, 0]
+        model.topic_sizes_ = {0: 2}
+        model.topic_embeddings_ = np.ones((1, 3))
+        model.topic_representations_ = {0: [("kept", 1.0)]}
+        model.topic_mapper_ = TopicMapper(model.topics_)
+        model.probabilities_ = np.ones((2, 1))
+        model.topic_aspects_ = {"Main": {0: [("kept", 1.0)]}}
+        model.custom_labels_ = ["0: kept"]
+        model.c_tf_idf_ = model.ctfidf_model.fit_transform(csr_matrix([[2, 1]]))
         return (
             model,
             np.ones((2, 3)),
@@ -51,8 +48,7 @@ def model_cache(tmp_path, monkeypatch):
 
     monkeypatch.setattr(nlp_utils, "LanguageProcessor", Processor)
     monkeypatch.setattr(nlp_utils, "calculate_model", compute)
-    monkeypatch.setattr(nlp_utils, "load_embedding_model", lambda *args: object())
-    monkeypatch.setattr(nlp_utils.BERTopic, "load", lambda *args, **kwargs: Model())
+    monkeypatch.setattr(nlp_utils, "load_embedding_model", lambda *args: BaseEmbedder())
 
     def load(**kwargs):
         settings = {
@@ -76,35 +72,44 @@ def model_cache(tmp_path, monkeypatch):
     return load, processors, computations
 
 
-def test_model_cache_round_trip_preserves_tokenizer_and_arrays(model_cache):
+def test_model_cache_round_trip_preserves_tokenizer_and_arrays(
+    model_cache, monkeypatch
+):
     load, processors, computations = model_cache
     first = load()
+
+    def reject_legacy_load(*args, **kwargs):
+        pytest.fail("BERTopic cache loads must use safetensors and JSON")
+
+    monkeypatch.setattr(nlp_utils.BERTopic, "load", reject_legacy_load)
+    monkeypatch.setattr("pickle.load", reject_legacy_load)
+    monkeypatch.setattr("sentence_transformers.SentenceTransformer", reject_legacy_load)
+    config = first[0] / "config.json"
+    params = json.loads(config.read_text())
+    assert "embedding_model" not in params
+    params["embedding_model"] = "ignored-cache-supplied-repository"
+    config.write_text(json.dumps(params))
     second = load()
 
     assert first[0] == second[0]
     assert len(computations) == 1
     assert processors[-1]["surface_filter"] == "drop"
+    assert processors[-1]["vocabulary"] == {"kept": 0, "token": 1}
     assert second[1].custom_labels_ == ["0: kept"]
     assert second[1].topic_aspects_ == first[1].topic_aspects_
     for before, after in zip(first[2:], second[2:], strict=True):
         np.testing.assert_array_equal(before, after)
 
 
-@pytest.mark.parametrize("sidecar", ["topics", "topic_aspects", "custom_labels"])
-def test_failed_save_does_not_leave_a_completed_cache(
-    model_cache, monkeypatch, sidecar
-):
-    load, _, _ = model_cache
+def test_failed_save_preserves_previous_completed_cache(model_cache, monkeypatch):
+    load, _, computations = model_cache
     path, model, embeddings, reduced_embeddings, _, _ = load()
 
-    original_open = builtins.open
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
 
-    def fail(path, mode="r", *args, **kwargs):
-        if mode == "wb" and str(path).endswith(f"-{sidecar}.pickle"):
-            raise OSError("disk full")
-        return original_open(path, mode, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "open", fail)
+    model.custom_labels_ = ["changed"]
+    monkeypatch.setattr(nlp_utils, "save_file", fail)
     with pytest.raises(OSError, match="disk full"):
         load(
             topic_model=model,
@@ -112,7 +117,29 @@ def test_failed_save_does_not_leave_a_completed_cache(
             reduced_embeddings=reduced_embeddings,
         )
 
-    assert not path.with_suffix(".finished").exists()
+    assert (path / ".finished").exists()
+    assert load()[1].custom_labels_ == ["0: kept"]
+    assert len(computations) == 1
+
+
+def test_missing_safetensors_rebuilds_without_loading_legacy_weights(
+    model_cache, monkeypatch
+):
+    load, _, computations = model_cache
+    path, *_ = load()
+    (path / "topic_embeddings.safetensors").unlink()
+    (path / "topic_embeddings.bin").write_bytes(b"legacy model")
+    (path.parent / f"{path.name}-topics.pickle").write_bytes(b"legacy topics")
+
+    def reject_legacy_load(*args, **kwargs):
+        pytest.fail("Must rebuild instead of opening a legacy cache")
+
+    monkeypatch.setattr(nlp_utils.BERTopic, "load", reject_legacy_load)
+    monkeypatch.setattr("torch.load", reject_legacy_load)
+    monkeypatch.setattr("pickle.load", reject_legacy_load)
+    assert load()[0] == path
+    assert len(computations) == 2
+    assert (path / "topic_embeddings.safetensors").exists()
 
 
 def test_cache_distinguishes_representation_order(model_cache):

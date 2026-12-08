@@ -4,11 +4,16 @@
   # Flake inputs
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable-small";
+    nixpkgs-intel-darwin.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
   };
 
   # Flake outputs
   outputs =
-    { self, nixpkgs }:
+    {
+      self,
+      nixpkgs,
+      nixpkgs-intel-darwin,
+    }:
     let
       # Systems supported
       allSystems = [
@@ -24,7 +29,9 @@
         nixpkgs.lib.genAttrs allSystems (
           system:
           f {
-            pkgs = import nixpkgs { inherit system; };
+            pkgs = import (if system == "x86_64-darwin" then nixpkgs-intel-darwin else nixpkgs) {
+              inherit system;
+            };
           }
         );
     in

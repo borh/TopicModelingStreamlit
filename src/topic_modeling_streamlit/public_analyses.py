@@ -3,6 +3,7 @@ import json
 import os
 import re
 import tempfile
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 
@@ -10,6 +11,7 @@ import pandas as pd
 import streamlit as st
 from filelock import FileLock
 
+from topic_modeling_streamlit.course_ui import apply_ui_styles
 from topic_modeling_streamlit.security import full_access, require_compute_access
 
 MAX_ANALYSES = 20
@@ -17,10 +19,12 @@ MAX_ANALYSIS_BYTES = 10 * 1024**2
 
 
 def publish_analysis(
-    app: str, key: str, topics: bytes, downloads: dict[str, bytes]
-) -> None:
+    app: str, key: str | None, topics: bytes, downloads: dict[str, bytes]
+) -> str:
     require_compute_access()
-    if app not in {"bertopic", "gensim"} or not re.fullmatch(r"[a-f0-9]{16}", key):
+    if app not in {"bertopic", "gensim"} or (
+        key is not None and not re.fullmatch(r"[a-f0-9]{16}", key)
+    ):
         raise ValueError("Invalid analysis identifier.")
     if 4 * (len(topics) + sum(map(len, downloads.values()))) // 3 > MAX_ANALYSIS_BYTES:
         raise ValueError("The published analysis exceeds the 10 MB limit.")
@@ -31,15 +35,25 @@ def publish_analysis(
                 name: base64.b64encode(data).decode()
                 for name, data in downloads.items()
             },
-        }
+        },
+        sort_keys=True,
     ).encode()
     if len(payload) > MAX_ANALYSIS_BYTES:
         raise ValueError("The published analysis exceeds the 10 MB limit.")
+    if key is None:
+        key = sha256(payload).hexdigest()[:16]
     directory = Path("published") / app
     directory.mkdir(parents=True, exist_ok=True)
     with FileLock(str(directory / ".lock"), timeout=10):
         path = directory / f"{key}.json"
-        if not path.exists() and len(list(directory.glob("*.json"))) >= MAX_ANALYSES:
+        if path.exists():
+            with path.open("rb") as existing:
+                if existing.read(len(payload) + 1) == payload:
+                    return key
+            raise ValueError(
+                "A different public analysis already exists with this identifier."
+            )
+        if len(list(directory.glob("*.json"))) >= MAX_ANALYSES:
             raise ValueError(
                 "The publication limit has been reached. Ask the administrator to remove unused analyses."
             )
@@ -49,26 +63,33 @@ def publish_analysis(
                 temporary = Path(file.name)
                 file.write(payload)
                 os.fchmod(file.fileno(), 0o640)
-            os.replace(temporary, path)
+            os.link(temporary, path)
+        except FileExistsError as exc:
+            raise ValueError(
+                "A public analysis already exists with this identifier."
+            ) from exc
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+    return key
 
 
 def public_view(app: str) -> None:
     if full_access():
         return
+    apply_ui_styles()
     st.title(
         f"{'BERTopic' if app == 'bertopic' else 'Gensim (LDA)'} — published analyses"
     )
-    st.info(
-        "To fit your own topic model, open this page from the university network "
-        "(133.1.0.0/16), for example on a campus lab computer. "
-        "From other networks, this page shows only published analyses.\n\n"
-        "自分でトピックモデルを計算するには、学内ネットワーク（133.1.0.0/16）"
-        "からこのページを開いてください（学内の演習室のパソコンなど）。"
-        "学外からは公開済みの分析だけを表示します。"
-    )
+    with st.container(border=True):
+        st.html(
+            '<p lang="en">To fit your own topic model, open this page from the university network '
+            "(133.1.0.0/16), for example on a campus lab computer. "
+            "From other networks, this page shows only published analyses.</p>"
+            '<p lang="ja">自分でトピックモデルを計算するには、学内ネットワーク（133.1.0.0/16）'
+            "からこのページを開いてください（学内の演習室のパソコンなど）。"
+            "学外からは公開済みの分析だけを表示します。</p>"
+        )
     directory = Path("published") / app
     paths = sorted(directory.glob("*.json"), key=lambda path: path.name)[:MAX_ANALYSES]
     if not paths:
@@ -101,17 +122,15 @@ def public_view(app: str) -> None:
     st.stop()
 
 
-def publish_button(
-    app: str, key: str, topics: bytes, downloads: dict[str, bytes]
-) -> None:
+def publish_button(app: str, topics: bytes, downloads: dict[str, bytes]) -> None:
     with st.expander("Publish analysis"):
         st.caption(
             "Publish the topic table and these downloads for anyone to view. Custom labels are included; inference text and prompts are excluded."
         )
         if st.button("Publish analysis", key=f"publish_{app}"):
             try:
-                publish_analysis(app, key, topics, downloads)
-                st.success("Analysis published.")
+                key = publish_analysis(app, None, topics, downloads)
+                st.success(f"Analysis {key} published.")
             except ValueError as exc:
                 st.error(str(exc))
 

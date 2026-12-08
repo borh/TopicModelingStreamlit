@@ -14,9 +14,8 @@ def test_end_to_end():
     # first render
     at = AppTest.from_file(FILE, default_timeout=TIMEOUT).run()
 
-    # Title and the initial helper balloon should be present
     assert len(at.title) and "BERTopic Playground" in at.title[0].value
-    assert any("Adjust your language" in msg.value for msg in at.info)
+    assert any(button.label == "Run course analysis" for button in at.main.button)
 
     changes = {
         "language_option": "English",
@@ -33,54 +32,30 @@ def test_end_to_end():
     # Simulate user pressing Compute!
     at.run()
 
-    # Six metrics (Works, Docs, Authors, Genres, Topics, Docs in topic -1) should appear.
-    assert len(at.metric) == 6
-    # Docs must show that at least one chunk was processed.
-    docs_metric = next(m for m in at.metric if m.label == "Docs")
-    assert int(docs_metric.value) > 0
+    assert any(heading.value == "Overview" for heading in at.header)
+    assert len(at.session_state["docs_full"]) > 0
 
 
-def test_tabs_and_selectbox_sync():
+def test_topic_detail_and_representations():
     at = AppTest.from_file(FILE, default_timeout=TIMEOUT).run()
-
-    # Simulate compute with a mix of representations including an LLM
     at.session_state["representation_model_option"] = [
         "KeyBERTInspired",
         "local:Qwen/Qwen3-1.7B",
     ]
     at.session_state["computed"] = True
-    at.session_state["selected_tab_name"] = "Label Management"
+    at.session_state["reload"] = True
     at.run()
-
-    # The unified section heading must appear
-    assert any("Topic Representations & Interpretation" in m.value for m in at.markdown)
-
-    # With radio-based navigation, only one "Select topic to analyze" widget is visible at a time.
-    count = sum(sb.label == "Select topic to analyze" for sb in at.selectbox)
-    assert count >= 1, (
-        "'Select topic to analyze' should be present in the current tab view"
+    assert not at.exception
+    assert any(heading.value == "Overview" for heading in at.header)
+    assert any(
+        {"Topic", "Count", "Representation", "KeyBERTInspired"}.issubset(
+            df.value.columns
+        )
+        for df in at.dataframe
     )
-
-    # The "Suggestion Prompt" text area must be present
-    assert any(ta.label == "Suggestion Prompt" for ta in at.text_area)
-
-    # The wide-table of representations should show topic info with representation columns
-    # Look for the main topic overview dataframe that has Topic, Count, and representation columns
-    topic_info_dfs = []
-    for df in at.dataframe:
-        try:
-            df_data = df.data
-            # Check for the main topic info table with basic columns and representation data
-            if (
-                b"Topic" in df_data
-                and b"Count" in df_data
-                and (b"KeyBERTInspired" in df_data or b"Main" in df_data)
-            ):
-                topic_info_dfs.append(df)
-        except Exception:  # noqa: BLE001, S112
-            continue
-
-    assert topic_info_dfs, "No topic overview table with representations found"
+    topic_id = at.dataframe[0].value["Topic"].iloc[0]
+    at.selectbox(key="topic_detail").select(int(topic_id)).run()
+    assert any(text_area.label == "Suggestion Prompt" for text_area in at.text_area)
 
 
 def test_corpus_browser_navigation():
@@ -102,10 +77,10 @@ def test_corpus_browser_navigation():
 
     at.run()
 
-    # Verify we have docs and can navigate
-    docs_metric = next(m for m in at.metric if m.label == "Docs")
-    num_docs = int(docs_metric.value)
+    num_docs = len(at.session_state["docs_full"])
     assert num_docs > 0
+
+    at.radio(key="result_view").set_value("Explore").run()
 
     # Test independent "Go to chunk id" navigation using the last chunk
     # This ensures we test author/work switching since last chunk likely belongs to different author/work
@@ -213,6 +188,8 @@ def test_topic_query_functionality():
 
     at.run()
 
+    at.radio(key="result_view").set_value("Explore").run()
+
     # Test topic query with a generic search term
     query_text = "story"
 
@@ -278,8 +255,10 @@ def test_settings_form_validation():
         )
 
 
-def test_device_selection_persistence():
-    """Test that device selection persists across reruns."""
+def test_applied_device_survives_draft_device_changes(monkeypatch):
+    from topic_modeling_streamlit import utils
+
+    monkeypatch.setattr(utils, "build_device_choices", lambda: ["cpu", "cuda:0"])
     at = AppTest.from_file(FILE, default_timeout=TIMEOUT).run()
 
     # Set CPU device (always available)
@@ -297,9 +276,7 @@ def test_device_selection_persistence():
     at.run()
     assert at.session_state["device_option"] == "cuda:0"
 
-    # Also verify the bare key is updated if set_options was called
-    if "device" in at.session_state:
-        assert at.session_state["device"] == "cuda:0"
+    assert at.session_state["device"] == "cpu"
 
 
 def test_mixed_representation_models():
@@ -318,8 +295,6 @@ def test_mixed_representation_models():
         at.session_state["representation_model_option"] = combo
         at.session_state["computed"] = True
         at.session_state["reload"] = True
-        # Ensure the Topic Overview tab is selected so the dataframe is rendered
-        at.session_state["selected_tab_name"] = "Topic Overview"
         at.run()
 
         # Should have columns for each representation in topic overview
@@ -464,23 +439,15 @@ def test_label_suggestion_models():
     at.session_state["chunks_option"] = 5  # Keep small for speed
     at.session_state["computed"] = True
     at.session_state["reload"] = True
-    # Navigate to label management tab and select a topic
-    at.session_state["selected_tab_name"] = "Label Management"
     at.run()
+    topic_id = int(at.dataframe[0].value["Topic"].iloc[0])
+    at.selectbox(key="topic_detail").select(topic_id).run()
 
     # Navigate to label management tab and select a topic
     if at.selectbox:
         # Find the topic selection selectbox in label tab
-        topic_selectboxes = [
-            sb for sb in at.selectbox if sb.key == "selected_topic_label"
-        ]
+        topic_selectboxes = [sb for sb in at.selectbox if sb.key == "topic_detail"]
         if topic_selectboxes and topic_selectboxes[0].options:
-            topic_choice = topic_selectboxes[0].options[0]
-            at.session_state["selected_topic_label"] = topic_choice
-
-            # Extract topic ID
-            topic_id = int(topic_choice.split(":")[0])
-
             # Get the actual options from the selectbox widget
             llm_selectbox = None
             for sb in at.selectbox:
@@ -520,8 +487,6 @@ def test_label_management_operations():
     # Set up model
     at.session_state["computed"] = True
     at.session_state["reload"] = True
-    # Ensure we are on Label Management tab so its UI is rendered
-    at.session_state["selected_tab_name"] = "Label Management"
     at.run()
 
     # Test that download functionality exists
@@ -587,17 +552,11 @@ def test_label_management_operations():
 
     # Test manual label editing
     if at.selectbox:
-        topic_selectboxes = [
-            sb for sb in at.selectbox if sb.key == "selected_topic_label"
-        ]
+        topic_selectboxes = [sb for sb in at.selectbox if sb.key == "topic_detail"]
         if topic_selectboxes and topic_selectboxes[0].options:
-            topic_choice = topic_selectboxes[0].options[0]
-            topic_id = int(topic_choice.split(":")[0])
-
-            # Should have text input for label editing
-            label_inputs = [
-                ti for ti in at.text_input if ti.key == f"lbl_input_{topic_id}"
-            ]
+            topic_id = int(at.dataframe[0].value["Topic"].iloc[0])
+            at.selectbox(key="topic_detail").select(topic_id).run()
+            label_inputs = [ti for ti in at.text_input if ti.label == "Edit label"]
             assert len(label_inputs) > 0, f"No label input found for topic {topic_id}"
 
             # Should have update button
@@ -667,13 +626,10 @@ def test_label_upload_functionality():
 
     # Navigate to label management tab
     if at.selectbox:
-        topic_selectboxes = [
-            sb for sb in at.selectbox if sb.key == "selected_topic_label"
-        ]
+        topic_selectboxes = [sb for sb in at.selectbox if sb.key == "topic_detail"]
         if topic_selectboxes and topic_selectboxes[0].options:
-            topic_choice = topic_selectboxes[0].options[0]
-            at.session_state["selected_topic_label"] = topic_choice
-            at.run()
+            topic_id = int(at.dataframe[0].value["Topic"].iloc[0])
+            topic_selectboxes[0].select(topic_id).run()
 
     # Get the current topic model from session state
     try:
@@ -996,14 +952,8 @@ def test_preset_application_consistency():
         ]
         if english_presets:
             preset_name = english_presets[0]
-            at.session_state["preset_selector"] = preset_name
-            at.run()
-
-            # Should show preset applied message
-            info_messages = [str(msg.value) for msg in at.info]
-            assert any("preset applied" in msg.lower() for msg in info_messages), (
-                "Should show preset applied message"
-            )
+            at.selectbox(key="preset_selector").select(preset_name).run()
+            assert "topic_model" not in at.session_state
 
             # Session state should be updated with preset values
             assert "embedding_model_option" in at.session_state, (

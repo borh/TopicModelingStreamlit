@@ -1,10 +1,9 @@
-import time
 from pathlib import Path
 
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from topic_modeling_streamlit.presets import PRESETS
+from topic_modeling_streamlit.presets import COURSE_PRESET, PRESETS
 
 # NOTE: Streamlit testing currently exposes chart widgets inconsistently across versions/environments
 # (different widget collections, missing keys, UnknownElement.value variations). Rather than asserting on
@@ -20,6 +19,8 @@ TIMEOUT = 60.0 * 45  # Increased timeout for full computation
 def _apply_preset_and_compute(preset_name: str):
     """Apply a preset and run full computation, ensuring unique cache."""
     at = AppTest.from_file(FILE, default_timeout=TIMEOUT).run()
+    if preset_name == COURSE_PRESET:
+        return at.button(key="course_run").click().run()
 
     # Get expected configuration
     expected_config = PRESETS[preset_name]
@@ -74,73 +75,13 @@ def test_preset_full_computation(preset_name):
     """Test that each preset completes full computation including topic inference."""
     at = _apply_preset_and_compute(preset_name)
 
-    # Wait for metrics to render (up to 5 seconds)
-    start = time.time()
-    while time.time() - start < 5:
-        if len(at.metric) >= 6:
-            break
-        time.sleep(0.1)  # Short pause between checks
-        at.run()  # Refresh app state
+    assert not at.exception
+    assert not at.error
+    assert any(heading.value == "Overview" for heading in at.header)
+    assert len(at.session_state["docs_full"]) > 0
+    assert len(at.dataframe[0].value) > 0
 
-    # Verify basic metrics are present
-    if len(at.metric) < 6:
-        # Enhanced diagnostics
-        print(f"\n[DEBUG] Preset: {preset_name}")
-        print(f"Metrics found: {len(at.metric)}")
-
-        # Check for errors in the app
-        if at.error:
-            print("App errors:", [str(e.value) for e in at.error])
-
-        # Check if topic_model exists in session state
-        if "topic_model" in at.session_state:
-            print("topic_model exists in session_state")
-        else:
-            print("topic_model NOT in session_state")
-
-        print("Available elements:")
-        try:
-            for i, el in enumerate(at):
-                print(f"  {i}: {type(el).__name__} (key={getattr(el, 'key', None)})")
-        except Exception as e:  # noqa: BLE001
-            print(f"Error enumerating elements: {e}")
-            if hasattr(at, "_tree"):
-                print(f"_tree type: {type(at._tree).__name__}")
-                if hasattr(at._tree, "values"):
-                    for i, el in enumerate(at._tree.values()):
-                        print(f"  {i}: {el}")
-                else:
-                    print("_tree has no 'values' method")
-        print("Session state:")
-        try:
-            keys = dir(at.session_state)
-            for k in keys:
-                if not k.startswith("__") and not k.startswith("_"):
-                    try:
-                        v = getattr(at.session_state, k)
-                        print(f"  {k}: {v}")
-                    except AttributeError:
-                        continue
-        except Exception as e:  # noqa: BLE001
-            print(f"Error reading session state: {e}")
-
-    # Add this check before the metric assertion:
-    if "topic_model" not in at.session_state:
-        pytest.fail(f"Preset {preset_name} failed to create topic model")
-
-    assert len(at.metric) == 6, (
-        f"Preset {preset_name} should show 6 metrics. Found: {len(at.metric)}"
-    )
-
-    # Verify we have documents
-    docs_metric = next(m for m in at.metric if m.label == "Docs")
-    num_docs = int(docs_metric.value)
-    assert num_docs > 0, f"Preset {preset_name} should produce documents"
-
-    # Verify we have topics
-    topics_metric = next(m for m in at.metric if m.label == "Topics")
-    num_topics = int(topics_metric.value)
-    assert num_topics > 0, f"Preset {preset_name} should produce topics"
+    at.radio(key="result_view").set_value("Explore").run()
 
     # print("aaaaaaa,,,,,,,,,", at.get("vega_lite_chart"))
     # print("bbbbbbb,,,,,,,,,", at.get("umap_plot"))

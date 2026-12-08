@@ -1,6 +1,5 @@
 import collections
 import logging
-import socket
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,7 +13,6 @@ import streamlit as st
 import torch
 import xxhash
 from bertopic import BERTopic
-from litellm.exceptions import RateLimitError, ServiceUnavailableError
 from plotly.graph_objs._figure import Figure  # type: ignore[import-not-found]
 from streamlit.delta_generator import DeltaGenerator
 from tenacity import (
@@ -25,18 +23,17 @@ from tenacity import (
     wait_exponential,
 )
 
+from topic_modeling_streamlit.course_ui import course_run_button, passage_text
 from topic_modeling_streamlit.data_lib import create_corpus_core
 from topic_modeling_streamlit.nlp_utils import (
     UD_POS_TAGS,
     LanguageProcessor,
     apply_first_aspect_labels_core,
     ensure_aspect_core,
-    generate_labels_core,
     get_default_prompt,
     get_embedding_model_options,
     llm_topic_suggestion,
     load_and_persist_model,
-    stratified_weighted_document_sampling,
     tokenizer_revision,
     topic_info_with_custom_names,
 )
@@ -45,6 +42,7 @@ from topic_modeling_streamlit.plotting import (
     visualize_documents_altair,
 )
 from topic_modeling_streamlit.presets import (
+    COURSE_PRESET,
     LLM_REPRESENTATION_OPTIONS,
     NON_LLM_REPRESENTATION_OPTIONS,
     PRESETS,
@@ -68,10 +66,10 @@ from topic_modeling_streamlit.streamlit_caches import (
 from topic_modeling_streamlit.utils import (
     apply_ui_options,
     build_device_choices,
-    filter_topic_choices,
     get_metadata_df,
     sample_representative_indices,
     strip_topic_prefix,
+    validate_chunking_settings,
 )
 
 logger = logging.getLogger(__name__)
@@ -109,54 +107,76 @@ def cached_llm_topic_suggestion(
     return llm_topic_suggestion(aspect, prompt, topic_id, _model, reps_docs, device)
 
 
-def set_options(reload: bool) -> None:
-    """Update session state from UI options and optionally mark for reload."""
-    if not reload:
-        st.session_state["computed"] = False
-    apply_ui_options(st.session_state, reload=reload)
-    st.toast("Compute!", icon="🎉")
-
-
 def apply_selected_preset() -> None:
     preset_name = st.session_state.get("preset_selector")
     if preset_name in PRESETS:
         st.session_state.update(PRESETS[preset_name])
-        st.session_state["reload"] = True
 
 
-st.set_page_config(layout="wide")
+def start_course_run() -> None:
+    st.session_state.update(
+        PRESETS[COURSE_PRESET],
+        preset_selector=COURSE_PRESET,
+        nr_label_words_option=3,
+        prompt_option=get_default_prompt("Japanese"),
+        device_option=build_device_choices()[0],
+    )
+
+
+def corpus_name(language: str) -> str:
+    if language == "English":
+        return "Standard Ebooks fiction selection"
+    return (
+        "Soranoha fiction selection"
+        if SORANOHA_DIR.exists()
+        else "Aozora Bunko fiction selection"
+    )
+
+
+st.set_page_config(layout="wide", initial_sidebar_state="collapsed")
 public_view("bertopic")
 
 
 st.title("BERTopic Playground")
+course_run = course_run_button(start_course_run)
+st.write("DH B 授業9 / Class 9 · Soranoha fiction selection")
 
-# Seed applied defaults; form *_option keys control pending values
-st.session_state.setdefault(
-    "applied_representation_model",
-    st.session_state.get("representation_model_option", ["KeyBERTInspired"]),
-)
-default_prompt_tpl = get_default_prompt(
-    st.session_state.get("language_option", "Japanese")
-)
-st.session_state.setdefault(
-    "applied_prompt", st.session_state.get("prompt_option", default_prompt_tpl)
-)
-st.markdown(
-    """
--   Application code: <https://github.com/borh/TopicModelingStreamlit>
--   BERTopic Github: <https://github.com/MaartenGr/BERTopic>
--   Official documentation: <https://maartengr.github.io/BERTopic/index.html>
-"""
+st.sidebar.header("Advanced settings")
+
+draft_language = st.session_state.get("language_option", "Japanese")
+previous_language = st.session_state.get("draft_language")
+if previous_language and previous_language != draft_language and not course_run:
+    st.session_state["preset_selector"] = "None"
+    previous_prompt = get_default_prompt(previous_language)
+    if st.session_state.get("prompt_option") == previous_prompt:
+        st.session_state["prompt_option"] = get_default_prompt(draft_language)
+    st.session_state["tokenizer_pos_filter_option"] = []
+st.session_state["draft_language"] = draft_language
+embedding_choices = get_embedding_model_options(draft_language)
+if st.session_state.get("embedding_model_option") not in embedding_choices:
+    st.session_state["embedding_model_option"] = embedding_choices[0]
+draft_tokenizer = st.session_state.get("tokenizer_dictionary_option", "")
+if draft_language == "English" and draft_tokenizer not in {
+    "spaCy/en_core_web_sm",
+    "spaCy/en_core_web_trf",
+}:
+    st.session_state["tokenizer_dictionary_option"] = "spaCy/en_core_web_sm"
+elif draft_language == "Japanese" and draft_tokenizer.startswith("spaCy/en_"):
+    st.session_state["tokenizer_dictionary_option"] = "MeCab/近現代口語小説UniDic"
+
+st.sidebar.radio(
+    "Language",
+    ("Japanese", "English"),
+    index=0,
+    horizontal=True,
+    key="language_option",
 )
 
-st.sidebar.header("BERTopic Settings")
-
-# Presets (filtered by selected language)
 with st.sidebar:
-    st.markdown("### Presets")
-    curr_lang = st.session_state.get("language_option", "Japanese")
     lang_presets = [
-        name for name, cfg in PRESETS.items() if cfg.get("language_option") == curr_lang
+        name
+        for name, cfg in PRESETS.items()
+        if cfg.get("language_option") == draft_language
     ]
     preset_name = st.selectbox(
         "Load recommended options",
@@ -166,76 +186,35 @@ with st.sidebar:
         help="Selecting a preset fills the sidebar options. Click Compute! to run.",
         on_change=apply_selected_preset,
     )
-    if preset_name and preset_name != "None":
-        st.info(f"Preset applied: {preset_name}. Review options then click Compute!")
+    if preset_name != "None":
+        st.write("Review the settings, then press **Compute!** to run.")
 
 
-language = st.sidebar.radio(
-    "Language",
-    ("Japanese", "English"),
-    index=0,
-    horizontal=True,
-    key="language_option",
-    on_change=set_options,
-    args=(False,),
-)
-
-
-@st.cache_data(max_entries=5, ttl=3600, show_spinner=True)
-def generate_labels(
-    cache_key: str,
-    nr_words: int,
-    aspect: str | None,
-    prompt: str,
-    device: str,
-    _model: BERTopic,
-    docs: list[str],
-) -> list[str]:
-    """
-    Delegate to core labeling logic without Streamlit dependencies.
-    """
-
-    _ = cache_key
-    return generate_labels_core(_model, nr_words, aspect, prompt, device, docs)
-
-
-def apply_first_aspect_labels(topic_model: BERTopic, docs: list[str]) -> None:
-    """
-    Update topic_model.custom_labels_ using core logic.
-    """
-
-    first_aspect = (
-        st.session_state["applied_representation_model"][0]
-        if st.session_state.get("applied_representation_model")
-        else None
-    )
-    if not first_aspect:
+def apply_first_aspect_labels(topic_model: BERTopic, options: dict) -> None:
+    representation = options["applied_representation_model"]
+    if not representation:
+        topic_model.custom_labels_ = None
         return
+    first_aspect = representation[0]
     nr_words = (
-        1
-        if first_aspect in LLM_REPRESENTATION_OPTIONS
-        else st.session_state.get("nr_label_words", 3)
+        1 if first_aspect in LLM_REPRESENTATION_OPTIONS else options["nr_label_words"]
     )
-    try:
-        prompt_val = st.session_state.get(
-            "applied_prompt", st.session_state.get("prompt", "")
-        )
-        apply_first_aspect_labels_core(
-            topic_model, first_aspect, nr_words, prompt_val, st.session_state.device
-        )
-    except RetryError:
-        st.warning("Rate limited while updating labels; keeping previous labels.")
-        return
+    apply_first_aspect_labels_core(
+        topic_model,
+        first_aspect,
+        nr_words,
+        options["applied_prompt"],
+        options["device"],
+    )
 
 
-def ensure_aspect(topic_model: BERTopic, aspect: str, docs: list[str]) -> None:
+def ensure_aspect(
+    topic_model: BERTopic, aspect: str, docs: list[str], options: dict
+) -> None:
     """
     Delegate aspect computation to core function.
     """
 
-    prompt_val = st.session_state.get(
-        "applied_prompt", st.session_state.get("prompt", "")
-    )
     # Cheap short‑circuit for LLM aspects: if we already have entries for all non‑outlier topics, skip
     if aspect in LLM_REPRESENTATION_OPTIONS:
         info = topic_model.get_topic_info().reset_index(drop=True)
@@ -246,10 +225,10 @@ def ensure_aspect(topic_model: BERTopic, aspect: str, docs: list[str]) -> None:
     ensure_aspect_core(
         topic_model,
         aspect,
-        prompt_val,
-        st.session_state["language"],
+        options["applied_prompt"],
+        options["language"],
         docs,
-        st.session_state.device,
+        options["device"],
     )
     return
 
@@ -263,10 +242,7 @@ def rep_settings_fragment() -> None:
     opts = NON_LLM_REPRESENTATION_OPTIONS + LLM_REPRESENTATION_OPTIONS
     # Multiselect for representation set. Do not mutate applied_* here.
     # Seed the form key on first load so the UI shows a sensible default
-    st.session_state.setdefault(
-        "representation_model_option",
-        st.session_state.get("applied_representation_model", ["KeyBERTInspired"]),
-    )
+    st.session_state.setdefault("representation_model_option", ["KeyBERTInspired"])
     st.multiselect(
         "Topic representation",
         opts,
@@ -275,9 +251,7 @@ def rep_settings_fragment() -> None:
     )
     # Prompt editor (collapsible), no side effects; value stored in prompt_option
     default_prompt = get_default_prompt(lang)
-    st.session_state.setdefault(
-        "prompt_option", st.session_state.get("applied_prompt", default_prompt)
-    )
+    st.session_state.setdefault("prompt_option", default_prompt)
     with st.expander("Prompt", expanded=False):
         st.text_area(
             "Prompt",
@@ -296,13 +270,10 @@ def create_settings_form() -> DeltaGenerator:
     settings = st.sidebar.form("settings")
 
     with settings:
-        # Adjust settings and press Compute! to run.
-        st.caption("Adjust settings and press Compute! to run.")
-
         st.markdown("### Topic Model Settings")
         settings.selectbox(
             "Embedding model",
-            get_embedding_model_options(lang),
+            embedding_choices,
             key="embedding_model_option",
             help="""Choose the sentence-embedding model used to vectorize your documents.
     
@@ -324,7 +295,7 @@ The embedding model transforms each document into a dense vector representation 
             "Label word count",
             min_value=1,
             max_value=10,
-            value=3,
+            value=None if "nr_label_words_option" in st.session_state else 3,
             key="nr_label_words_option",
             help="Number of words for each generated topic label (non-LLM reps). LLM-based labels always use 1 word.",
         )
@@ -348,7 +319,7 @@ The embedding model transforms each document into a dense vector representation 
             "Minimum cluster size (HDBSCAN)",
             min_value=2,
             max_value=1000,
-            value=10,
+            value=None if "min_cluster_size_option" in st.session_state else 10,
             step=1,
             key="min_cluster_size_option",
             help="""Smallest group of documents that HDBSCAN keeps as a topic (BERTopic's `min_topic_size`, default 10).
@@ -360,7 +331,7 @@ The embedding model transforms each document into a dense vector representation 
             "UMAP random seed",
             min_value=0,
             max_value=2**31 - 1,
-            value=1,
+            value=None if "umap_random_state_option" in st.session_state else 1,
             step=1,
             key="umap_random_state_option",
             help="""Seed for the UMAP reduction (15 neighbours, 5 dimensions) that HDBSCAN clusters.
@@ -419,7 +390,9 @@ The same seed and settings give the same topics. Change only the seed to see how
         settings.multiselect(
             "Token features",
             ["orth", "lemma", "pos1"],
-            ["orth"],
+            default=None
+            if "tokenizer_features_option" in st.session_state
+            else ["orth"],
             key="tokenizer_features_option",
             help="""Which attributes to extract per token.
 
@@ -435,7 +408,9 @@ The same seed and settings give the same topics. Change only the seed to see how
         )
         # Decide which POS tags can be removed
         if lang == "Japanese":
-            dict_type = st.session_state.get("dictionary_type", "")
+            dict_type = st.session_state.get(
+                "tokenizer_dictionary_option", ""
+            ).partition("/")[2]
             if st.session_state.get("tokenizer_dictionary_option", "").startswith(
                 "lingrep/"
             ):
@@ -484,7 +459,7 @@ The same seed and settings give the same topics. Change only the seed to see how
         settings.multiselect(
             "Remove POS tags",
             pos_choices,
-            [],
+            default=None,
             key="tokenizer_pos_filter_option",
             help="""Exclude tokens matching these part-of-speech tags.
 
@@ -510,7 +485,7 @@ The same seed and settings give the same topics. Change only the seed to see how
         settings.select_slider(
             "N-gram range",
             options=range(1, 5),
-            value=(1, 1),
+            value=None if "ngram_range_option" in st.session_state else (1, 1),
             key="ngram_range_option",
             help="""Min and max n-gram length for feature extraction.
 
@@ -529,7 +504,7 @@ The same seed and settings give the same topics. Change only the seed to see how
             "Max document frequency",
             min_value=0.0,
             max_value=1.0,
-            value=0.9,
+            value=None if "max_df_option" in st.session_state else 0.9,
             step=0.05,
             key="max_df_option",
             help="Ignore tokens that appear in more than this fraction of topics. Topic words are computed from one joined document per topic, so 1.0 keeps every token.",
@@ -542,7 +517,7 @@ The same seed and settings give the same topics. Change only the seed to see how
             "Chunk size (tokens)",
             min_value=10,
             max_value=8000,
-            value=100,
+            value=None if "chunksize_option" in st.session_state else 100,
             step=10,
             key="chunksize_option",
             help="""Number of tokens per text chunk.
@@ -564,8 +539,8 @@ Chunks respect sentence boundaries when possible.""",
         settings.number_input(
             "Min chunk size (tokens)",
             min_value=1,
-            value=20,
-            max_value=st.session_state.get("chunksize_option", 100),
+            value=None if "min_chunksize_option" in st.session_state else 20,
+            max_value=8000,
             step=1,
             key="min_chunksize_option",
             help="Drop any chunk smaller than this number of tokens.",
@@ -574,92 +549,13 @@ Chunks respect sentence boundaries when possible.""",
             "Chunks per document (0 = all)",
             min_value=0,
             max_value=1000,
-            value=50,
+            value=None if "chunks_option" in st.session_state else 50,
             step=1,
             key="chunks_option",
             help="Limit how many chunks to extract per document (0 = take all).",
         )
 
     return settings
-
-
-settings = create_settings_form()
-submit_all = settings.form_submit_button("Compute!", on_click=set_options, args=(True,))
-
-# Initialize the persistent flag
-if "computed" not in st.session_state:
-    st.session_state["computed"] = False
-
-# When the Compute! button is pressed, mark that we've computed
-if submit_all:
-    st.session_state["computed"] = True
-
-# Ensure unique_id is set on first load
-if "unique_id" not in st.session_state:
-    set_options(False)
-
-# Ensure device bare key is always in sync in case set_options wasn't called
-if "device_option" in st.session_state:
-    st.session_state["device"] = st.session_state["device_option"]
-
-# Gate all heavy work until after the first Compute!
-if not st.session_state["computed"]:
-    st.info(
-        "Adjust your language/model/tokenizer options in the sidebar and then click **Compute!**"
-    )
-    st.stop()
-
-st.sidebar.markdown(
-    f"""
-### References
--   <https://github.com/MaartenGr/BERTopic>
--   <https://arxiv.org/abs/2203.05794>
--   <https://github.com/borh/TopicModelingStreamlit>
-
-Running on {socket.gethostname()}
-"""
-)
-
-
-corpus_identity = None
-if st.session_state["language"] == "Japanese" and SORANOHA_DIR.exists():
-    try:
-        all_metadata, corpus_identity = load_soranoha_corpus()
-    except ValueError as error:
-        st.error(str(error))
-        st.stop()
-    st.caption(
-        f"Soranoha: {all_metadata.height} works · release {all_metadata['release'][0]}"
-    )
-    st.caption(
-        "NDC is bibliographic classification. The inherited high/low selection labels are recorded separately."
-    )
-else:
-    all_metadata = get_metadata_df(st.session_state["language"], ui_warn=True)
-
-# Ensure current UI options (sidebar *_option values) are applied before corpus creation:
-apply_ui_options(st.session_state, reload=False)
-
-if st.session_state["language"] == "Japanese":
-    text_dir = (
-        SORANOHA_DIR / "texts"
-        if corpus_identity
-        else Path("./Aozora-Bunko-Fiction-Selection-2022-05-30/Plain/")
-    )
-    if not text_dir.exists():
-        st.error(
-            "Missing Aozora texts directory: Aozora-Bunko-Fiction-Selection-2022-05-30/Plain/\n"
-            "Please download the text files into this folder."
-        )
-        st.stop()
-else:
-    text_dir = Path("./standard-ebooks-selection/")
-    if not text_dir.exists():
-        st.error(
-            "Missing Standard Ebooks texts directory: standard-ebooks-selection/\n"
-            "Please place the .txt files into this folder."
-        )
-        st.stop()
 
 
 @st.cache_data(max_entries=5, ttl=3600, show_spinner=True, show_time=True)
@@ -692,66 +588,607 @@ def create_corpus(
     )
 
 
-if all_metadata is None and st.session_state["language"] == "Japanese":
-    st.stop()
-try:
+def build_analysis(options: dict) -> dict:
+    require_compute_access()
+    validate_chunking_settings(options["chunksize"], options["min_chunksize"])
+
+    language = options["language"]
+    corpus = corpus_name(language)
+    if language == "Japanese" and SORANOHA_DIR.exists():
+        all_metadata, corpus_identity = load_soranoha_corpus()
+        text_dir = SORANOHA_DIR / "texts"
+        release = all_metadata["release"][0]
+    else:
+        corpus_identity = None
+        release = None
+        if language == "Japanese":
+            text_dir = Path("Aozora-Bunko-Fiction-Selection-2022-05-30/Plain")
+        else:
+            text_dir = Path("standard-ebooks-selection")
+        if not text_dir.is_dir():
+            raise ValueError(
+                f"Missing {corpus} texts. Place the text files in {text_dir}."
+            )
+        all_metadata = get_metadata_df(language, ui_warn=True)
+        if all_metadata is None and language == "Japanese":
+            raise ValueError(f"Restore the {corpus} metadata before running again.")
+
+    if not text_dir.is_dir():
+        raise ValueError(f"Missing {corpus} texts. Place the text files in {text_dir}.")
     docs, metadata = create_corpus(
         all_metadata,
-        st.session_state["language"],
-        st.session_state["chunksize"],
-        st.session_state["min_chunksize"],
-        st.session_state["chunks"],
-        st.session_state["tokenizer_type"],
-        st.session_state["dictionary_type"],
+        language,
+        options["chunksize"],
+        options["min_chunksize"],
+        options["chunks"],
+        options["tokenizer_type"],
+        options["dictionary_type"],
         tuple(
             (str(path), path.stat().st_size, path.stat().st_mtime_ns)
             for path in sorted(text_dir.glob("*.txt"))
         ),
-        tokenizer_revision(
-            st.session_state["tokenizer_type"], st.session_state["dictionary_type"]
-        ),
+        tokenizer_revision(options["tokenizer_type"], options["dictionary_type"]),
         text_dir if corpus_identity else None,
     )
-except ValueError as e:
-    st.error(f"Unable to build corpus: {e}")
-    st.stop()
-st.session_state["docs_full"] = list(docs)
-st.session_state["metadata_full"] = metadata.clone()
-assert len(st.session_state["docs_full"]) == st.session_state["metadata_full"].height, (
-    f"docs/metadata length mismatch right after corpus creation: "
-    f"{len(st.session_state['docs_full'])} vs {st.session_state['metadata_full'].height}"
-)
+    if not docs:
+        raise ValueError("No passages were found. Check the corpus and chunk settings.")
 
-# Clamp doc_id globally to valid range for docs/metadata
-if "doc_id" in st.session_state:
-    max_idx = len(docs) - 1
-    st.session_state["doc_id"] = min(st.session_state["doc_id"], max_idx)
+    with st.spinner(
+        "Fitting the topic model. When several people compute at once, runs take turns."
+    ):
+        path, model, embeddings, reduced_embeddings, topics, probs = (
+            load_and_persist_model(
+                docs,
+                language,
+                options["embedding_model"],
+                options["applied_representation_model"],
+                options["applied_prompt"],
+                options["nr_topics"],
+                options["tokenizer_type"],
+                options["dictionary_type"],
+                options["ngram_range"],
+                options["max_df"],
+                options["tokenizer_features"],
+                options["tokenizer_pos_filter"],
+                surface_filter=options["surface_filter"],
+                device=options["device"],
+                model_kwargs={
+                    "dtype": torch.bfloat16,
+                    "attn_implementation": "sdpa",
+                },
+                corpus_identity=corpus_identity,
+                min_cluster_size=options["min_cluster_size"],
+                umap_random_state=options["umap_random_state"],
+            )
+        )
+
+    representations = options["applied_representation_model"]
+    for aspect in representations:
+        try:
+            with st.spinner(f"Computing representation for {aspect}…"):
+                ensure_aspect(model, aspect, docs, options)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Unable to compute topic representation %s: %s", aspect, exc)
+            st.warning(f"Skipped the {aspect} topic representation.")
+    if representations:
+        with st.spinner(f"Generating topic labels with {representations[0]}…"):
+            apply_first_aspect_labels(model, options)
+
+    return {
+        "topic_model_path": path,
+        "topic_model": model,
+        "embeddings": embeddings,
+        "reduced_embeddings": reduced_embeddings,
+        "topics": topics,
+        "probs": probs,
+        "docs_full": docs,
+        "metadata_full": metadata,
+        "corpus_name": corpus,
+        "corpus_release": release,
+    }
 
 
-authors = list(
-    metadata.select(pl.col("author"))
-    .unique()
-    .sort(pl.col("author"))
-    .get_column("author")
-)
-
-with st.expander("Debug information"):
-    st.write(st.session_state)
+settings = create_settings_form()
+custom_run = settings.form_submit_button("Compute!")
+with st.sidebar.expander("References"):
     st.markdown(
-        f"""
-    -   Authors: {", ".join(authors)}
-    -   Works: {metadata.select(pl.col("title")).n_unique()}
-    -   Docs: {len(docs)}
-        - Sample: {docs[0][:100]}
-    -   Chunksize: {st.session_state.chunksize}
-    -   Chunks/doc: {st.session_state.chunks}
-    -   Topic reduction (limit): {st.session_state.nr_topics}
-    -   Model: {st.session_state.embedding_model}
-    -   Representation: {st.session_state.applied_representation_model}
-    -   Active labeling aspect: {(st.session_state["applied_representation_model"][0] if st.session_state["applied_representation_model"] else "None")}
-    """
+        """
+- [BERTopic documentation](https://maartengr.github.io/BERTopic/index.html)
+- [BERTopic paper](https://arxiv.org/abs/2203.05794)
+- [Application code](https://github.com/borh/TopicModelingStreamlit)
+"""
     )
 
+draft_options = {
+    key: value
+    for key, value in st.session_state.items()
+    if isinstance(key, str)
+    and key.endswith("_option")
+    and key != "show_outliers_option"
+}
+st.session_state.setdefault("unique_id", "")
+reload_requested = st.session_state.pop("reload", False)
+if (
+    course_run
+    or custom_run
+    or reload_requested
+    or (
+        st.session_state.get("computed", False)
+        and "topic_model" not in st.session_state
+    )
+):
+    apply_ui_options(draft_options, reload=True)
+    run_label = "Custom settings"
+    if course_run:
+        run_label = COURSE_PRESET
+    elif (
+        preset_name is not None
+        and preset_name in PRESETS
+        and all(
+            draft_options.get(key) == value
+            for key, value in PRESETS[preset_name].items()
+        )
+    ):
+        run_label = preset_name
+
+    try:
+        with st.spinner("Preparing the passages and topic model…", show_time=True):
+            if run_label == COURSE_PRESET and not SORANOHA_DIR.is_dir():
+                raise ValueError(
+                    "The Class 9 run requires the Soranoha fiction selection. "
+                    "Ask the administrator to restore the course corpus and try again."
+                )
+            completed_analysis = build_analysis(draft_options)
+    except torch.OutOfMemoryError:
+        st.error(
+            "The model ran out of memory. Choose CPU under Hardware if you used a GPU, "
+            "or reduce Chunks per document in Advanced settings. Press Compute! to retry."
+        )
+    except RetryError:
+        st.error(
+            "The label provider is busy. Wait a moment or choose another model in Advanced settings, then run again."
+        )
+    except (ValueError, OSError) as exc:
+        st.error(f"Unable to run the analysis. {exc}")
+    except Exception:
+        logger.exception("Unable to run the analysis")
+        st.error(
+            "Unable to run the analysis. Try again or choose a different model in Advanced settings."
+        )
+    else:
+        applied_options = {
+            key: value
+            for key, value in draft_options.items()
+            if not key.endswith("_option") and key != "reload"
+        }
+        st.session_state.update(
+            applied_options,
+            **completed_analysis,
+            analysis_profile=run_label,
+        )
+        st.session_state["analysis_options"] = applied_options
+        st.session_state["analysis_run_number"] = (
+            st.session_state.get("analysis_run_number", 0) + 1
+        )
+        st.session_state["labels_version"] = 0
+        st.session_state["result_view"] = "Overview"
+        for key in (
+            "topic_detail",
+            "author",
+            "work",
+            "last_work",
+            "doc_id",
+            "slider_doc_id",
+            "input_doc_id",
+            "sugg_prompt_override",
+        ):
+            st.session_state.pop(key, None)
+    finally:
+        st.session_state["computed"] = "topic_model" in st.session_state
+
+if "analysis_options" not in st.session_state:
+    st.stop()
+
+applied_options = st.session_state["analysis_options"]
+language = applied_options["language"]
+topic_model_path = st.session_state["topic_model_path"]
+topic_model = st.session_state["topic_model"]
+embeddings = st.session_state["embeddings"]
+reduced_embeddings = st.session_state["reduced_embeddings"]
+topics = st.session_state["topics"]
+probs = st.session_state["probs"]
+docs = st.session_state["docs_full"]
+metadata = st.session_state["metadata_full"]
+authors = sorted(metadata["author"].unique().to_list())
+
+result_view = st.radio(
+    "Result view",
+    ["Overview", "Explore"],
+    horizontal=True,
+    key="result_view",
+    label_visibility="collapsed",
+)
+assigned = sum(topic != -1 for topic in topic_model.topic_sizes_)
+unassigned = topic_model.topic_sizes_.get(-1, 0)
+
+
+def render_topic_details(tid: int, current: str) -> None:
+    st.subheader(f"Topic {tid}" if tid != -1 else "Unassigned passages")
+    words = topic_model.get_topic(tid)
+    if words:
+        terms = ", ".join(word for word, _ in words[:10] if word)
+        st.write(f"**Top terms** · {terms}")
+    n_docs = st.number_input(
+        "Number of representative passages",
+        min_value=1,
+        max_value=20,
+        value=3,
+        key=f"repr_docs_n_{tid}",
+    )
+    weights = probs if probs is not None and tid >= 0 else np.ones(len(docs))
+    reps_idx = sample_representative_indices(
+        docs, metadata, topics, weights, tid, n_docs
+    )
+    scored = probs is not None and probs.ndim == 2 and tid >= 0
+    if scored:
+        reps_idx.sort(key=lambda index: float(probs[index, tid]), reverse=True)
+    if not reps_idx:
+        st.info("No representative passages are available for this topic.")
+    for idx in reps_idx:
+        chunk_id = metadata["docid"][idx]
+        author = metadata["author"][idx]
+        work = metadata["title"][idx]
+        score = f" · Topic score {probs[idx, tid]:.3f}" if scored else ""
+        st.markdown(f"**{author} · {work} · Passage {chunk_id}{score}**")
+        passage_text(docs[idx], "ja" if language == "Japanese" else "en")
+
+    with st.expander("Edit topic label"):
+        edit_label(tid, current)
+
+
+def edit_label(tid: int, current: str) -> None:
+    label_key = (
+        f"lbl_input_{tid}_{st.session_state['analysis_run_number']}"
+        f"_{st.session_state['labels_version']}"
+    )
+    st.session_state.setdefault(label_key, current)
+    new_label = st.text_input("Edit label", max_chars=MAX_LABEL_CHARS, key=label_key)
+    if st.button("Update Label", key=f"update_label_{tid}"):
+        value = new_label.strip()
+        default = topic_model.topic_labels_[tid]
+        topic_model.set_topic_labels({tid: f"{tid}: {value}" if value else default})
+        st.session_state["labels_version"] += 1
+        st.session_state["updated_topic_label"] = tid
+        st.rerun()
+    if st.session_state.pop("updated_topic_label", None) == tid:
+        st.success("Label updated.")
+
+    llm_choices = LLM_REPRESENTATION_OPTIONS
+    llm_options = ["None"] + llm_choices
+
+    def _suggest_label(key: str, topic_id: int):
+        # always fetch the latest dropdown choice
+        llm_key = f"llm_sugg_{topic_id}"
+        sel = st.session_state.get(llm_key, "None")
+        aspect = None if sel == "None" else sel
+        prompt_override = st.session_state.get(
+            "sugg_prompt_override", st.session_state.prompt
+        )
+
+        # LLM-based label suggestion for single topic
+        if aspect and aspect in LLM_REPRESENTATION_OPTIONS:
+            with st.spinner(f"Generating label suggestion with {aspect}..."):
+                nr_samples = st.session_state.get(f"sugg_nr_docs_{topic_id}", 8)
+                reps_idx = sample_representative_indices(
+                    st.session_state["docs_full"],
+                    st.session_state["metadata_full"],
+                    topic_model.topics_,
+                    probs,
+                    topic_id,
+                    nr_samples,
+                )
+                reps = [st.session_state["docs_full"][i] for i in reps_idx]
+                topic_keywords = topic_model.get_topic(topic_id)
+
+                cache_key = xxhash.xxh3_64_hexdigest(
+                    f"{topic_model_path}|{aspect}|{prompt_override}|{topic_id}|{st.session_state.device}".encode()
+                )
+                try:
+                    suggestion = cached_llm_topic_suggestion(
+                        cache_key,
+                        aspect,
+                        prompt_override,
+                        topic_id,
+                        topic_model,
+                        reps,
+                        st.session_state.device,
+                    ) or "_".join(w for w, _ in topic_keywords[:3])
+                except RetryError:
+                    st.error(
+                        "The selected LLM provider hit its rate limit. "
+                        "Please pick a different model or try again shortly."
+                    )
+                    return
+
+        # else if it's a non-LLM aspect that actually exists
+        elif aspect and aspect in getattr(topic_model, "topic_aspects_", {}):
+            rep = topic_model.representation_model.get(aspect)
+            if rep and hasattr(rep, "prompt"):
+                orig = rep.prompt
+                rep.prompt = prompt_override or orig
+
+            nr = st.session_state.nr_label_words
+            try:
+                labels_all = topic_model.generate_topic_labels(
+                    nr_words=nr,
+                    topic_prefix=False,
+                    separator="_",
+                    aspect=aspect,
+                )
+                # Map to the requested topic_id
+                info = topic_model.get_topic_info().reset_index(drop=True)
+                tids = info["Topic"].tolist()
+                try:
+                    idx = tids.index(topic_id)
+                    lbl = labels_all[idx]
+                except ValueError:
+                    lbl = "_".join(w for w, _ in topic_model.get_topic(topic_id)[:3])
+                suggestion = lbl
+            except (KeyError, IndexError):
+                suggestion = "_".join(w for w, _ in topic_model.get_topic(topic_id)[:3])
+
+            if rep and hasattr(rep, "prompt"):
+                rep.prompt = orig
+
+        # otherwise default to top 3 words
+        else:
+            suggestion = "_".join(w for w, _ in topic_model.get_topic(topic_id)[:3])
+
+        st.session_state[key] = suggestion
+        # No need to set tab index or rerun - suggestion appears immediately in the text input
+
+    with st.form(key=f"label_suggestion_form_{tid}"):
+        st.selectbox(
+            "Suggestion model",
+            options=llm_options,
+            index=min(1, len(llm_options) - 1),
+            key=f"llm_sugg_{tid}",
+            help="If you select a model, the Prompt below will be used. [DOCUMENTS] and [KEYWORDS] are placeholders.",
+        )
+
+        st.number_input(
+            "Number of representative docs for suggestion",
+            min_value=1,
+            max_value=20,
+            value=8,
+            key=f"sugg_nr_docs_{tid}",
+        )
+
+        default_prompt = get_default_prompt(st.session_state["language"])
+        initial_prompt = (
+            st.session_state.get("sugg_prompt_override")
+            or (
+                st.session_state.get("applied_prompt") or st.session_state.get("prompt")
+            )
+            or default_prompt
+        )
+        with st.expander("Suggestion Prompt", expanded=False):
+            st.text_area(
+                "Suggestion Prompt",
+                max_chars=MAX_PROMPT_CHARS,
+                value=initial_prompt,
+                key="sugg_prompt_override",
+                label_visibility="collapsed",
+            )
+
+        # Only suggest button inside the form
+        st.form_submit_button(
+            "Suggest Label",
+            on_click=_suggest_label,
+            args=(label_key, tid),
+        )
+
+
+def render_label_files() -> None:
+    topic_info = topic_info_with_custom_names(
+        topic_model.get_topic_info(), topic_model.custom_labels_
+    )
+    actual_topic_ids = topic_info["Topic"].tolist()
+    clean_labels = strip_topic_prefix(
+        topic_info["CustomName"].tolist(), actual_topic_ids
+    )
+    label_table = pd.DataFrame(
+        {"topic_id": actual_topic_ids, "custom_label": clean_labels}
+    )
+    st.download_button(
+        "Download labels CSV",
+        csv_bytes(label_table),
+        file_name="custom_topic_labels.csv",
+        mime="text/csv",
+    )
+    run_number = st.session_state["analysis_run_number"]
+    up = st.file_uploader(
+        "Upload labels CSV", type="csv", key=f"upload_labels_{run_number}"
+    )
+    if up:
+        data = up.getvalue()
+        upload_key = f"processed_upload_{run_number}_{xxhash.xxh3_64_hexdigest(data)}"
+        if upload_key not in st.session_state:
+            try:
+                validate_upload(data)
+                df_up = pl.read_csv(data)
+                if set(df_up.columns) != {"topic_id", "custom_label"}:
+                    raise ValueError("CSV must contain 'topic_id' and 'custom_label'.")
+                imported = {}
+                for row in df_up.to_dicts():
+                    topic_id = row["topic_id"]
+                    label = str(row["custom_label"] or "")
+                    if (
+                        not isinstance(topic_id, int)
+                        or topic_id not in actual_topic_ids
+                        or topic_id in imported
+                    ):
+                        raise ValueError(
+                            "Topic IDs must be unique integers within this model's topic range."
+                        )
+                    validate_text(label, MAX_LABEL_CHARS)
+                    imported[topic_id] = (
+                        f"{topic_id}: {label}"
+                        if label
+                        else topic_model.topic_labels_[topic_id]
+                    )
+                topic_model.set_topic_labels(imported)
+                st.session_state["labels_version"] += 1
+                st.session_state[upload_key] = True
+                st.session_state["label_file_message"] = "Labels imported."
+                st.rerun()
+            except (ValueError, pl.exceptions.PolarsError) as exc:
+                st.error(f"Unable to import labels. {exc}")
+    if st.button("Reset to defaults"):
+        try:
+            apply_first_aspect_labels(topic_model, applied_options)
+        except Exception:
+            logger.exception("Unable to restore default topic labels")
+            st.warning("Failed to regenerate labels. Try again shortly.")
+        else:
+            st.session_state["labels_version"] += 1
+            st.session_state["label_file_message"] = "Default labels restored."
+            st.rerun()
+    if message := st.session_state.pop("label_file_message", None):
+        st.success(message)
+
+
+def render_exports() -> None:
+    publication_topics = topic_info_with_custom_names(
+        topic_model.get_topic_info(), topic_model.custom_labels_
+    )[["Topic", "Count", "CustomName"]]
+    document_topics = metadata.to_pandas()
+    document_topics["topic"] = topics
+    document_topics["text"] = docs
+    publication_downloads = {
+        "topics": csv_bytes(publication_topics),
+        "documents": csv_bytes(document_topics),
+    }
+    st.download_button(
+        "Download passages, topics and sources",
+        publication_downloads["documents"],
+        file_name="bertopic-documents.csv",
+        mime="text/csv",
+    )
+    publish_button(
+        "bertopic",
+        publication_downloads["topics"],
+        publication_downloads,
+    )
+
+
+if result_view == "Overview":
+    st.header("Overview")
+    st.write(
+        f"**{st.session_state['corpus_name']}** · {st.session_state['analysis_profile']}"
+    )
+    works = metadata.select(pl.struct("author", "title").n_unique()).item()
+    counts = ((works, "work"), (len(docs), "passage"), (assigned, "topic"))
+    st.write(
+        " · ".join(
+            f"**{count:,} {noun}{'' if count == 1 else 's'}**" for count, noun in counts
+        )
+    )
+    passage_label = "passage" if unassigned == 1 else "passages"
+    st.write(f"{unassigned:,} unassigned {passage_label}")
+
+    if not assigned:
+        st.warning(
+            "Every passage is unassigned. Lower Minimum cluster size in Advanced settings "
+            "and press Compute! to try again."
+        )
+    else:
+        info = topic_info_with_custom_names(
+            topic_model.get_topic_info(), topic_model.custom_labels_
+        )
+        ids = info["Topic"].tolist()
+        names = [
+            label if label != default else ""
+            for label, default in zip(info["CustomName"], info["Name"], strict=True)
+        ]
+        custom_labels = dict(zip(ids, strip_topic_prefix(names, ids), strict=True))
+        top_terms = {
+            tid: ", ".join(word for word, _ in topic_model.get_topic(tid)[:3] if word)
+            for tid in ids
+        }
+        summary = pd.DataFrame(
+            [
+                {
+                    "Topic": tid,
+                    "Label": custom_labels[tid],
+                    "Top terms": top_terms[tid],
+                    "Passages": topic_model.topic_sizes_[tid],
+                }
+                for tid in ids
+                if tid != -1
+            ]
+        ).sort_values("Passages", ascending=False, kind="stable")
+        st.subheader("Topics")
+        st.dataframe(
+            summary,
+            hide_index=True,
+            height=min(260, 35 * (len(summary) + 1) + 3),
+            column_config={
+                "Topic": st.column_config.NumberColumn(width="small"),
+                "Passages": st.column_config.NumberColumn(width="small"),
+            },
+        )
+        topic_id = st.selectbox(
+            "Explore a topic",
+            summary["Topic"].tolist() + ([-1] if unassigned else []),
+            index=None,
+            placeholder="Choose a topic",
+            format_func=lambda tid: (
+                "Unassigned passages"
+                if tid == -1
+                else f"{tid} · {custom_labels[tid] or top_terms[tid]}"
+            ),
+            key="topic_detail",
+        )
+        if topic_id is not None:
+            render_topic_details(topic_id, custom_labels[topic_id])
+        if applied_options["applied_representation_model"]:
+            with st.expander("Topic representations"):
+                st.dataframe(
+                    info.drop(columns=["Representative_Docs"], errors="ignore"),
+                    hide_index=True,
+                    use_container_width=True,
+                )
+
+    with st.expander("Run details"):
+        st.write(f"{len(authors)} authors · {metadata['genre'].n_unique()} genres")
+        st.write(f"Embedding model · {applied_options['embedding_model']}")
+        st.write(
+            f"Tokenizer and dictionary · {applied_options['tokenizer_dictionary']}"
+        )
+        st.write(f"Minimum cluster size · {applied_options['min_cluster_size']}")
+        st.write(f"Passage size · {applied_options['chunksize']} tokens")
+        if release := st.session_state["corpus_release"]:
+            st.code(release, language=None)
+            st.write(
+                "NDC is the bibliographic classification. The inherited high/low selection labels are recorded separately."
+            )
+
+    with st.expander("Downloads and sharing"):
+        render_exports()
+        render_label_files()
+    st.stop()
+
+st.header("Explore")
+if not assigned:
+    st.info(
+        "Run an analysis that finds at least one topic to explore maps and comparisons."
+    )
+    st.stop()
+
+model_creation_time = datetime.fromtimestamp(
+    topic_model_path.stat().st_mtime, tz=UTC
+).astimezone(timezone(timedelta(hours=9)))
 
 if not metadata.is_empty():
     with st.expander("Open to see basic document stats"):
@@ -786,186 +1223,6 @@ if not metadata.is_empty():
             )
         )
 
-# Load/fit model only once per Compute!
-# If we've never loaded it, or options changed (`reload`), call load_and_persist_model.
-if (
-    st.session_state.get("reload")
-    or "topic_model" not in st.session_state
-    or st.session_state["topic_model"].nr_topics != st.session_state.nr_topics
-    or st.session_state.get("model_corpus_identity") != corpus_identity
-):
-    # Apply all current UI options and mark for reload
-    apply_ui_options(st.session_state, reload=True)
-
-    try:
-        with st.spinner(
-            "Fitting the topic model. When several people compute at once, runs take turns."
-        ):
-            (
-                topic_model_path,
-                topic_model,
-                embeddings,
-                reduced_embeddings,
-                topics,
-                probs,
-            ) = load_and_persist_model(
-                docs,
-                st.session_state["language"],
-                st.session_state.embedding_model,
-                st.session_state["applied_representation_model"],
-                st.session_state["applied_prompt"],
-                st.session_state.nr_topics,
-                st.session_state.tokenizer_type,
-                st.session_state.dictionary_type,
-                st.session_state.ngram_range,
-                st.session_state.max_df,
-                st.session_state.tokenizer_features,
-                st.session_state.tokenizer_pos_filter,
-                surface_filter=st.session_state.surface_filter,
-                device=st.session_state.device,
-                model_kwargs={
-                    "dtype": torch.bfloat16,
-                    "attn_implementation": "sdpa",
-                },
-                corpus_identity=corpus_identity,
-                min_cluster_size=st.session_state.min_cluster_size,
-                umap_random_state=st.session_state.umap_random_state,
-            )
-    except RetryError:
-        st.error(
-            "Rate limit exceeded for the selected LLM provider. "
-            "Please pick another model or wait a moment and retry."
-        )
-        st.stop()
-    except ValueError as e:
-        # Surface tokenization / empty-corpus errors to the UI with a clear message.
-        st.error(f"Unable to build model: {e}")
-        st.stop()
-    st.session_state.update(
-        {
-            "topic_model_path": topic_model_path,
-            "topic_model": topic_model,
-            "embeddings": embeddings,
-            "reduced_embeddings": reduced_embeddings,
-            "topics": topics,
-            "probs": probs,
-            "model_corpus_identity": corpus_identity,
-        }
-    )
-    st.session_state["reload"] = False
-    first_aspect = (
-        st.session_state["applied_representation_model"][0]
-        if st.session_state["applied_representation_model"]
-        else None
-    )
-    if first_aspect and first_aspect in LLM_REPRESENTATION_OPTIONS:
-        with st.spinner(f"Generating default labels with {first_aspect}..."):
-            apply_first_aspect_labels(topic_model, docs)
-    else:
-        apply_first_aspect_labels(topic_model, docs)
-    # Populate/refresh all selected aspect representations without refit
-    for asp in st.session_state.get("applied_representation_model", []):
-        try:
-            if asp in LLM_REPRESENTATION_OPTIONS:
-                with st.spinner(f"Computing LLM representation: {asp}..."):
-                    ensure_aspect(topic_model, asp, docs)
-            else:
-                with st.spinner(f"Computing representation: {asp}"):
-                    ensure_aspect(topic_model, asp, docs)
-        except RateLimitError as e:
-            st.warning(f"Skipping aspect {asp} due to LLM rate limit: {e}")
-            continue
-        except ServiceUnavailableError as e:
-            st.warning(f"Skipping aspect {asp} due to LLM service unavailability: {e}")
-            continue
-        except Exception as e:  # noqa: BLE001
-            st.warning(f"Skipping aspect {asp} due to error: {e}")
-            continue
-else:
-    topic_model_path = st.session_state["topic_model_path"]
-    topic_model = st.session_state["topic_model"]
-    embeddings = st.session_state["embeddings"]
-    reduced_embeddings = st.session_state["reduced_embeddings"]
-    topics = st.session_state["topics"]
-    probs = st.session_state["probs"]
-
-
-# Initialize default custom labels only once (so subsequent reruns or user edits aren't clobbered)
-if not getattr(topic_model, "custom_labels_", None):
-    first_aspect = (
-        st.session_state["applied_representation_model"][0]
-        if st.session_state["applied_representation_model"]
-        else None
-    )
-    if first_aspect is not None:
-        label_words = (
-            1
-            if first_aspect in LLM_REPRESENTATION_OPTIONS
-            else st.session_state.get("nr_label_words", 3)
-        )
-        try:
-            if first_aspect in LLM_REPRESENTATION_OPTIONS:
-                with st.spinner(f"Generating default labels with {first_aspect}..."):
-                    default_labels = generate_labels(
-                        str(topic_model_path),
-                        label_words,
-                        first_aspect,
-                        st.session_state.applied_prompt,
-                        st.session_state.device,
-                        topic_model,
-                        docs,
-                    )
-            else:
-                default_labels = generate_labels(
-                    str(topic_model_path),
-                    label_words,
-                    first_aspect,
-                    st.session_state.applied_prompt,
-                    st.session_state.device,
-                    topic_model,
-                    docs,
-                )
-        except RetryError:
-            st.error(
-                f"Rate limit exceeded for LLM provider {first_aspect}. "
-                "Please try another model or wait a moment and retry."
-            )
-            st.stop()
-        # store them both in the model and on the custom_labels_ attribute
-        topic_model.custom_labels_ = default_labels
-        topic_model.set_topic_labels(default_labels)
-
-mc1, mc2, mc3, mc4, mc5, mc6 = st.columns(6)
-mc1.metric("Works", value=metadata.select(pl.col("title")).n_unique())
-mc2.metric("Docs", value=len(docs))
-mc3.metric("Authors", value=len(authors))
-mc4.metric("Genres", value=metadata.select(pl.col("genre")).n_unique())
-mc5.metric(
-    "Topics",
-    value=sum(topic != -1 for topic in topic_model.topic_sizes_),
-    help="Topics found by HDBSCAN, not counting the outlier topic -1.",
-)
-mc6.metric(
-    "Docs in topic -1",
-    value=topic_model.topic_sizes_.get(-1, 0),
-    help="Documents HDBSCAN left unassigned (outliers).",
-)
-
-model_creation_time = datetime.fromtimestamp(
-    topic_model_path.stat().st_mtime, tz=UTC
-).astimezone(timezone(timedelta(hours=9)))
-
-st.sidebar.write(
-    f"Model {topic_model_path} created on {model_creation_time:%Y-%m-%d %H:%M}"
-)
-
-if all(topic == -1 for topic in topic_model.topic_sizes_):
-    st.warning(
-        f"HDBSCAN found no topics: all {len(docs):,} documents are in the outlier "
-        "topic -1. Lower the minimum cluster size (HDBSCAN) and press Compute! again."
-    )
-    st.stop()
-
 if not st.session_state.applied_representation_model:
     st.markdown("## Topic word browser")
 
@@ -989,19 +1246,19 @@ if not st.session_state.applied_representation_model:
         st.markdown(
             """
             ### Topic Word Browser
-            
+
             This visualization presents the most important words for each topic based on **c-TF-IDF scores** (class-based Term Frequency-Inverse Document Frequency).
-            
+
             **How to interpret:**
             - **Bar length** indicates the word's importance to that topic (c-TF-IDF score)
             - **Words** are ranked by how distinctive they are to each topic vs. other topics
             - Topics are labeled with either auto-generated IDs or custom labels if representation models were used
-            
+
             **c-TF-IDF scoring:**
             - Combines frequency of word in topic (TF) with its uniqueness across topics (IDF)
             - High scores = words that are frequent in this topic but rare in others
             - This identifies the most discriminative vocabulary for each topic
-            
+
             **Analysis tips:**
             - Look for semantic coherence within each topic's top words
             - Check if topics are too similar (overlapping vocabulary) - may indicate need for topic reduction
@@ -1271,467 +1528,9 @@ if work_docids:
     if doc_id >= len(docs):
         doc_id = max(0, len(docs) - 1)
         st.session_state["doc_id"] = doc_id
-    st.markdown(f"> {docs[doc_id]}")
+    passage_text(docs[doc_id], "ja" if language == "Japanese" else "en")
     st.write(topic_model.visualize_distribution(probs[doc_id], min_probability=0.0))
 
-
-st.markdown("## Topic Representations & Interpretation")
-
-
-def _sync_selected_topic(changed_key: str):
-    """
-    Whenever one tab’s selectbox changes, write its value into
-    st.session_state['selected_topic'] and propagate to the other two.
-    """
-    sel = st.session_state[changed_key]
-    st.session_state["selected_topic"] = sel
-    for k in ("selected_topic_docs", "selected_topic_label"):
-        if k != changed_key:
-            st.session_state[k] = sel
-
-
-tab_names = ["Topic Overview", "Representative Documents", "Label Management"]
-
-default_tab = st.session_state.get("selected_tab_name")
-if default_tab not in tab_names:
-    default_tab = "Topic Overview"
-
-# Single radio definition
-selected_tab = st.radio(
-    "Select view",
-    options=tab_names,
-    index=tab_names.index(default_tab),
-    key="selected_tab_name",
-    horizontal=True,
-)
-
-# build the `full_topic_info` exactly as before
-base_info_df = topic_model.get_topic_info().reset_index(drop=True)
-topic_info_df = topic_info_with_custom_names(
-    base_info_df, getattr(topic_model, "custom_labels_", None)
-)
-rep_df = pd.json_normalize(topic_info_df["Representation"].tolist())
-non_empty_columns = [
-    column for column in rep_df.columns if rep_df[column].map(bool).any()
-]
-rep_df = rep_df[non_empty_columns]
-full_topic_info = pd.concat(
-    [topic_info_df.drop(columns=["Representation", "Representative_Docs"]), rep_df],
-    axis=1,
-)
-
-# build the topic selector options once
-topic_choices: list[str] = []
-topic_idx_map: dict[int, int] = {}
-
-records = topic_info_df.to_dict(orient="records")
-# Collect all topic ids and names first
-tids = [int(r["Topic"]) for r in records]
-names = [r.get("CustomName") or r.get("Name") or "" for r in records]
-clean_names = strip_topic_prefix(names, tids)
-
-for i, tid0 in enumerate(tids):
-    topic_choices.append(f"{tid0}: {clean_names[i]}")
-    topic_idx_map[tid0] = i
-# Compute visible choices based on the checkbox but keep full choices for indexing
-show_outliers = bool(st.session_state.get("show_outliers_option", False))
-
-visible_choices = filter_topic_choices(topic_choices, show_outliers)
-
-
-# Ensure a valid selected value if previously set to hidden -1
-def _coerce_visible(key: str):
-    v = st.session_state.get(key)
-    if v and v not in visible_choices and visible_choices:
-        st.session_state[key] = visible_choices[0]
-
-
-if selected_tab == "Topic Overview":
-    st.caption("Overview of your topics and default labels")
-    # Strip out any empty entries in list-columns; skip non-list cells
-    for col in full_topic_info.columns.difference(
-        ["Topic", "Count", "Name", "CustomName"]
-    ):
-        full_topic_info[col] = full_topic_info[col].apply(
-            lambda items: [x for x in items if x] if isinstance(items, list) else items
-        )
-    if not show_outliers:
-        full_topic_info = full_topic_info[full_topic_info["Topic"] != -1]
-    st.dataframe(full_topic_info, use_container_width=True)
-
-elif not visible_choices:
-    st.info("No topics are available. Enable outliers to inspect unassigned documents.")
-
-elif selected_tab == "Representative Documents":
-    _coerce_visible("selected_topic_docs")
-    st.selectbox(
-        "Select topic to analyze",
-        visible_choices,
-        key="selected_topic_docs",
-        on_change=_sync_selected_topic,
-        args=("selected_topic_docs",),
-    )
-    tid = int(st.session_state["selected_topic_docs"].split(":", 1)[0])
-    st.subheader(f"Representative Documents for Topic {tid}")
-    n_docs = int(
-        st.number_input(
-            "Number of representative docs",
-            min_value=1,
-            max_value=20,
-            value=5,
-            key=f"repr_docs_n_{tid}",
-        )
-    )
-    docs_all = st.session_state["docs_full"]
-    metadata_all = st.session_state["metadata_full"]
-    topic_indices = [i for i, t in enumerate(topic_model.topics_) if t == tid]
-    reps_idx = []
-    if topic_indices:
-        sampled_map = stratified_weighted_document_sampling(
-            docs_all,
-            metadata_all,
-            topic_model.topics_,
-            probs,
-            nr_docs=n_docs,
-            stratify_by="genre",
-            seed=42,
-        )
-        reps_texts = sampled_map.get(tid, [])
-        used = set()
-        for txt in reps_texts:
-            for idx in topic_indices:
-                if idx not in used and docs[idx] == txt:
-                    reps_idx.append(idx)
-                    used.add(idx)
-                    break
-        if reps_idx and probs is not None:
-            reps_idx.sort(key=lambda i: float(probs[i, tid]), reverse=True)
-
-    if len(reps_idx) < n_docs:
-        st.info(
-            f"Only {len(reps_idx)} representative document(s) available "
-            f"for Topic {tid} (requested {n_docs})."
-        )
-
-    if not reps_idx:
-        st.write("No documents found for this topic.")
-    else:
-        for idx in reps_idx:
-            chunk_id = metadata["docid"][idx]
-            author = metadata["author"][idx]
-            work = (
-                metadata["title"][idx]
-                if "title" in metadata.columns
-                else "(unknown work)"
-            )
-            score = float(probs[idx, tid]) if probs is not None else None
-            score_str = f" — Score: {score:.3f}" if score is not None else ""
-            st.markdown(f"**Chunk {chunk_id} — {author} — {work}{score_str}**")
-            st.write(docs[idx])
-            st.write("---")
-
-elif selected_tab == "Label Management":
-    _coerce_visible("selected_topic_label")
-    st.selectbox(
-        "Select topic to analyze",
-        visible_choices,
-        key="selected_topic_label",
-        on_change=_sync_selected_topic,
-        args=("selected_topic_label",),
-    )
-    tid = int(st.session_state["selected_topic_label"].split(":", 1)[0])
-    try:
-        index = topic_idx_map[tid]
-    except KeyError:
-        base_info_df = topic_model.get_topic_info().reset_index(drop=True)
-        topic_info_df = topic_info_with_custom_names(
-            base_info_df, getattr(topic_model, "custom_labels_", None)
-        )
-        topic_idx_map = {
-            int(r["Topic"]): i
-            for i, r in enumerate(topic_info_df.to_dict(orient="records"))
-        }
-        index = topic_idx_map.get(tid, 0)
-    st.subheader("Edit custom label")
-    if not getattr(topic_model, "custom_labels_", None):
-        topic_model.custom_labels_ = [
-            f"{int(r['Topic'])}: {r.get('Name', '')}"
-            for r in topic_info_df.to_dict(orient="records")
-        ]
-        topic_model.set_topic_labels(topic_model.custom_labels_)
-
-    current = strip_topic_prefix([topic_model.custom_labels_[index]], [tid])[0]
-    st.session_state.setdefault(f"lbl_input_{tid}", current)
-    new_lbl = st.text_input(
-        "Edit label", max_chars=MAX_LABEL_CHARS, key=f"lbl_input_{tid}"
-    )
-    llm_choices = LLM_REPRESENTATION_OPTIONS
-    llm_options = ["None"] + llm_choices
-
-    def _suggest_label(key: str, topic_id: int):
-        # always fetch the latest dropdown choice
-        llm_key = f"llm_sugg_{topic_id}"
-        sel = st.session_state.get(llm_key, "None")
-        aspect = None if sel == "None" else sel
-        prompt_override = st.session_state.get(
-            "sugg_prompt_override", st.session_state.prompt
-        )
-
-        # LLM-based label suggestion for single topic
-        if aspect and aspect in LLM_REPRESENTATION_OPTIONS:
-            with st.spinner(f"Generating label suggestion with {aspect}..."):
-                nr_samples = st.session_state.get(f"sugg_nr_docs_{topic_id}", 8)
-                reps_idx = sample_representative_indices(
-                    st.session_state["docs_full"],
-                    st.session_state["metadata_full"],
-                    topic_model.topics_,
-                    probs,
-                    topic_id,
-                    nr_samples,
-                )
-                reps = [st.session_state["docs_full"][i] for i in reps_idx]
-                topic_keywords = topic_model.get_topic(topic_id)
-
-                cache_key = xxhash.xxh3_64_hexdigest(
-                    f"{topic_model_path}|{aspect}|{prompt_override}|{topic_id}|{st.session_state.device}".encode()
-                )
-                try:
-                    suggestion = cached_llm_topic_suggestion(
-                        cache_key,
-                        aspect,
-                        prompt_override,
-                        topic_id,
-                        topic_model,
-                        reps,
-                        st.session_state.device,
-                    ) or "_".join(w for w, _ in topic_keywords[:3])
-                except RetryError:
-                    st.error(
-                        "The selected LLM provider hit its rate limit. "
-                        "Please pick a different model or try again shortly."
-                    )
-                    return
-
-        # else if it's a non-LLM aspect that actually exists
-        elif aspect and aspect in getattr(topic_model, "topic_aspects_", {}):
-            rep = topic_model.representation_model.get(aspect)
-            if rep and hasattr(rep, "prompt"):
-                orig = rep.prompt
-                rep.prompt = prompt_override or orig
-
-            nr = st.session_state.nr_label_words
-            try:
-                labels_all = topic_model.generate_topic_labels(
-                    nr_words=nr,
-                    topic_prefix=False,
-                    separator="_",
-                    aspect=aspect,
-                )
-                # Map to the requested topic_id
-                info = topic_model.get_topic_info().reset_index(drop=True)
-                tids = info["Topic"].tolist()
-                try:
-                    idx = tids.index(topic_id)
-                    lbl = labels_all[idx]
-                except ValueError:
-                    lbl = "_".join(w for w, _ in topic_model.get_topic(topic_id)[:3])
-                suggestion = lbl
-            except (KeyError, IndexError):
-                suggestion = "_".join(w for w, _ in topic_model.get_topic(topic_id)[:3])
-
-            if rep and hasattr(rep, "prompt"):
-                rep.prompt = orig
-
-        # otherwise default to top 3 words
-        else:
-            suggestion = "_".join(w for w, _ in topic_model.get_topic(topic_id)[:3])
-
-        st.session_state[key] = suggestion
-        # No need to set tab index or rerun - suggestion appears immediately in the text input
-
-    with st.form(key=f"label_suggestion_form_{tid}"):
-        st.selectbox(
-            "Suggestion model",
-            options=llm_options,
-            index=min(1, len(llm_options) - 1),
-            key=f"llm_sugg_{tid}",
-            help="If you select a model, the Prompt below will be used. [DOCUMENTS] and [KEYWORDS] are placeholders.",
-        )
-
-        st.number_input(
-            "Number of representative docs for suggestion",
-            min_value=1,
-            max_value=20,
-            value=8,
-            key=f"sugg_nr_docs_{tid}",
-        )
-
-        default_prompt = get_default_prompt(st.session_state["language"])
-        initial_prompt = (
-            st.session_state.get("sugg_prompt_override")
-            or (
-                st.session_state.get("applied_prompt") or st.session_state.get("prompt")
-            )
-            or default_prompt
-        )
-        with st.expander("Suggestion Prompt", expanded=False):
-            st.text_area(
-                "Suggestion Prompt",
-                max_chars=MAX_PROMPT_CHARS,
-                value=initial_prompt,
-                key="sugg_prompt_override",
-                label_visibility="collapsed",
-            )
-
-        # Only suggest button inside the form
-        st.form_submit_button(
-            "Suggest Label",
-            on_click=_suggest_label,
-            args=(f"lbl_input_{tid}", tid),
-        )
-
-    # Outside form: update button runs immediately
-    if st.button("Update Label", key=f"update_label_{tid}"):
-        new_lbl = st.session_state.get(f"lbl_input_{tid}", "")
-        updated_full = f"{tid}: {new_lbl}"
-        topic_model.custom_labels_[index] = updated_full
-        topic_model.set_topic_labels(topic_model.custom_labels_)
-        st.session_state["labels_version"] = (
-            st.session_state.get("labels_version", 0) + 1
-        )
-
-        # --- Rebuild dropdown option list with updated labels ---
-        base_info_df = topic_model.get_topic_info().reset_index(drop=True)
-        topic_info_df = topic_info_with_custom_names(
-            base_info_df, getattr(topic_model, "custom_labels_", None)
-        )
-        records = topic_info_df.to_dict(orient="records")
-        tids = [int(r["Topic"]) for r in records]
-        names = [r.get("CustomName") or r.get("Name") or "" for r in records]
-        clean_names = strip_topic_prefix(names, tids)
-        topic_choices[:] = [f"{tid0}: {clean_names[i]}" for i, tid0 in enumerate(tids)]
-        visible_choices[:] = filter_topic_choices(
-            topic_choices, bool(st.session_state.get("show_outliers_option", False))
-        )
-
-        st.success(
-            "✅ Label updated! Visualizations and selectors have been refreshed."
-        )
-        st.rerun()  # force reload so selectbox options update this run
-
-    # Show recent update confirmation
-    if st.session_state.get(f"label_just_updated_{tid}", False):
-        st.info("✅ Label was recently updated")
-        # Clear the flag after showing it
-        st.session_state[f"label_just_updated_{tid}"] = False
-
-    st.markdown("---")
-    col_dl, col_ul, col_rst = st.columns(3)
-
-    with col_dl:
-        # Always prepare the CSV data for download
-        topic_info = topic_model.get_topic_info().reset_index(drop=True)
-        actual_topic_ids = topic_info["Topic"].tolist()
-
-        # Extract clean labels (remove topic_id prefix)
-        clean_labels = strip_topic_prefix(topic_model.custom_labels_, actual_topic_ids)
-
-        df_lbl = pl.DataFrame(
-            {
-                "topic_id": actual_topic_ids,
-                "custom_label": clean_labels,
-            }
-        )
-
-        st.download_button(
-            "Download labels CSV",
-            csv_bytes(df_lbl.to_pandas()),
-            file_name="custom_topic_labels.csv",
-            mime="text/csv",
-            help="Download current topic labels as CSV for editing and re-upload",
-        )
-
-    with col_ul:
-        up = st.file_uploader("Upload labels CSV", type="csv")
-        if up:
-            data = up.getvalue()
-            upload_key = f"processed_upload_{xxhash.xxh3_64_hexdigest(data)}"
-            if upload_key not in st.session_state:
-                try:
-                    validate_upload(data)
-                    df_up = pl.read_csv(data)
-                    if set(df_up.columns) != {"topic_id", "custom_label"}:
-                        raise ValueError(
-                            "CSV must contain 'topic_id' and 'custom_label'."
-                        )
-                    actual_topic_ids = topic_model.get_topic_info()["Topic"].tolist()
-                    imported = {}
-                    for row in df_up.to_dicts():
-                        topic_id = row["topic_id"]
-                        label = row["custom_label"] or ""
-                        if (
-                            not isinstance(topic_id, int)
-                            or topic_id not in actual_topic_ids
-                            or topic_id in imported
-                        ):
-                            raise ValueError(
-                                "Topic IDs must be unique integers within this model's topic range."
-                            )
-                        validate_text(str(label), MAX_LABEL_CHARS)
-                        imported[topic_id] = str(label)
-                    labels = [
-                        f"{topic}: {imported[topic]}"
-                        if topic in imported
-                        else topic_model.custom_labels_[index]
-                        for index, topic in enumerate(actual_topic_ids)
-                    ]
-                    topic_model.set_topic_labels(labels)
-                    st.session_state[upload_key] = True
-                    st.session_state.active_tab_index = 2
-                    st.success(
-                        "Uploaded & applied labels. Refreshing visualizations..."
-                    )
-                    st.rerun()
-                except (ValueError, pl.exceptions.PolarsError) as exc:
-                    st.error(f"Unable to import labels: {exc}")
-
-    with col_rst:
-        if st.button("Reset to defaults"):
-            try:
-                apply_first_aspect_labels(topic_model, docs)
-                st.session_state["labels_just_reset"] = True
-                st.success(
-                    "Reset to default labels! Changes will appear in visualizations on next interaction."
-                )
-            except Exception:  # noqa: BLE001
-                st.warning("Failed to regenerate labels; keeping previous labels.")
-
-        if st.session_state.get("labels_just_reset", False):
-            st.info("✅ Labels were recently reset to defaults")
-            st.session_state["labels_just_reset"] = False
-
-publication_topics = topic_info_with_custom_names(
-    topic_model.get_topic_info(), topic_model.custom_labels_
-)[["Topic", "Count", "CustomName"]]
-document_topics = metadata.to_pandas()
-document_topics["topic"] = topics
-document_topics["text"] = docs
-publication_downloads = {
-    "topics": csv_bytes(publication_topics),
-    "documents": csv_bytes(document_topics),
-}
-st.download_button(
-    "Download passages, topics and sources",
-    publication_downloads["documents"],
-    file_name="bertopic-documents.csv",
-    mime="text/csv",
-)
-publish_button(
-    "bertopic",
-    xxhash.xxh3_64_hexdigest(str(topic_model_path).encode()),
-    publication_downloads["topics"],
-    publication_downloads,
-)
 
 "## Topic information"
 

@@ -2,8 +2,10 @@ from typing import Any
 
 from topic_modeling_streamlit.nlp_utils import UD_POS_TAGS, get_default_prompt
 
+COURSE_PRESET = "DH B 授業9 / Class 9 (Ruri v3 130M, content-word lemmas)"
+
 PRESETS: dict[str, dict[str, Any]] = {
-    "DH B 授業9 / Class 9 (Ruri v3 130M, content-word lemmas)": {
+    COURSE_PRESET: {
         "language_option": "Japanese",
         "embedding_model_option": "cl-nagoya/ruri-v3-130m",
         "representation_model_option": [],

@@ -192,7 +192,9 @@ def test_disk_cache_survives_process_restart_and_concurrent_requests(
     }
     docs = [["cat", "pet"], ["dog", "pet"]]
     with (
-        patch("gensim.models.LdaModel", wraps=LdaModel) as train,
+        patch.object(
+            LdaModel, "update", autospec=True, side_effect=LdaModel.update
+        ) as train,
         ThreadPoolExecutor(max_workers=8) as pool,
     ):
         results = list(
@@ -201,14 +203,25 @@ def test_disk_cache_survives_process_restart_and_concurrent_requests(
     assert train.call_count == 1
     for model, dictionary, corpus in results:
         np.testing.assert_array_equal(model.get_topics(), results[0][0].get_topics())
+        np.testing.assert_array_equal(
+            model.random_state.get_state()[1], results[0][0].random_state.get_state()[1]
+        )
         assert len(dictionary) == 3
         assert corpus == results[0][2]
-    assert len(list((tmp_path / "cache/lda").glob("*.pickle"))) == 1
+    inference = [model.inference(corpus)[0] for model, _, corpus in results]
+    for gamma in inference[1:]:
+        np.testing.assert_array_equal(gamma, inference[0])
+    cache = tmp_path / "cache/lda"
+    assert len(list(cache.glob("*.safetensors"))) == 1
+    assert not (cache / "shared.pickle").exists()
     code = """
 from unittest.mock import patch
 from topic_modeling_streamlit.gensim_lib import load_or_train_lda
-with patch('gensim.models.LdaModel', side_effect=AssertionError('must reload')):
-    model, dictionary, corpus = load_or_train_lda('shared', [], min_df=1, max_df=1)
+with patch('gensim.models.LdaModel.update', side_effect=AssertionError('must reload')):
+    model, dictionary, corpus = load_or_train_lda(
+        'shared', [['cat', 'pet'], ['dog', 'pet']], min_df=1, max_df=1.0,
+        num_topics=2, passes=1, iterations=10, random_state=42,
+    )
     assert model.num_topics == 2 and len(dictionary) == 3 and len(corpus) == 2
 """
     subprocess.run(
@@ -219,6 +232,11 @@ with patch('gensim.models.LdaModel', side_effect=AssertionError('must reload')):
             "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
         },
     )
-    (tmp_path / "cache/lda/shared.pickle").write_bytes(b"")
+    import pickle
+
+    legacy = pickle.dumps(("legacy model", None, None))
+    (cache / "shared.pickle").write_bytes(legacy)
+    (cache / "shared.safetensors").write_bytes(b"truncated")
     recovered = load_or_train_lda("shared", docs, **settings)
     assert recovered[0].num_topics == 2
+    assert (cache / "shared.pickle").read_bytes() == legacy

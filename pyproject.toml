@@ -43,7 +43,7 @@ dependencies = [
     "sudachipy>=0.6.10",
     "tenacity>=9.1.2",
     "tiktoken>=0.9.0",
-    "torch>=2.7.1",
+    "torch>=2.13",
     "torchdr>=0.3,<1",
     "transformers>=5.10.0,<6",
     "tqdm>=4.67.1",
@@ -54,14 +54,14 @@ dependencies = [
 
 [project.optional-dependencies]
 cpu = [
-    "torch>=2.11; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torch>=2.13; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 cuda = [
     "bitsandbytes>=0.46.1; sys_platform == 'linux' and platform_machine == 'x86_64'",
-    "torch>=2.11; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torch>=2.13; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 rocm = [
-    "torch>=2.11; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "torch>=2.13; sys_platform == 'linux' and platform_machine == 'x86_64'",
     "triton-rocm>=3.7.1; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 mlx = [
@@ -93,7 +93,6 @@ doctest_optionflags = "NORMALIZE_WHITESPACE IGNORE_EXCEPTION_DETAIL"
 
 [tool.uv]
 exclude-newer = "P3D"
-exclude-newer-package = { lingrep = "2026-12-01T00:00:00Z" }
 environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
     "sys_platform == 'darwin' and platform_machine == 'arm64'",
@@ -115,7 +114,7 @@ en-core-web-trf = { url = "https://github.com/explosion/spacy-models/releases/do
 ja-core-news-sm = { url = "https://github.com/explosion/spacy-models/releases/download/ja_core_news_sm-3.8.0/ja_core_news_sm-3.8.0-py3-none-any.whl" }
 torch = [
     { index = "pytorch-cpu", extra = "cpu" },
-    { index = "pytorch-cu128", extra = "cuda" },
+    { index = "pytorch-cu132", extra = "cuda" },
     { index = "pytorch-rocm72", extra = "rocm" },
 ]
 triton-rocm = { index = "pytorch-rocm72", extra = "rocm" }
@@ -126,8 +125,8 @@ url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
 [[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
+name = "pytorch-cu132"
+url = "https://download.pytorch.org/whl/cu132"
 explicit = true
 
 [[tool.uv.index]]

@@ -6,6 +6,8 @@ let
     hash = "sha256-gzyh1x7thb3jwhxjpu4xATh3Qbiqi5qCJRNAlKZ3thk=";
   };
   speelyBrotli = pkgs.brotli.overrideAttrs (old: {
+    __intentionallyOverridingVersion = true;
+    version = "1.2.0";
     patches = (old.patches or [ ]) ++ [ securityPatch ];
   });
   speelyPkgs = pkgs // {

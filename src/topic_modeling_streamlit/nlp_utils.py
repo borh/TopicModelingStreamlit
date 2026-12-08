@@ -1,7 +1,9 @@
+import json
 import logging
 import os
 import pickle
 import shlex
+import tempfile
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Mapping
@@ -22,6 +24,8 @@ import sudachipy
 import torch
 import xxhash
 from bertopic import BERTopic
+from bertopic._bertopic import _create_model_from_files
+from bertopic.backend._utils import select_backend
 from bertopic.representation import (
     KeyBERTInspired,
     LiteLLM,
@@ -29,6 +33,8 @@ from bertopic.representation import (
 )
 from fugashi import Tagger
 from litellm.exceptions import RateLimitError, ServiceUnavailableError
+from safetensors import SafetensorError
+from safetensors.numpy import load_file, save_file
 from sklearn.feature_extraction.text import CountVectorizer
 from tenacity import retry, retry_if_exception_type, stop_after_delay, wait_exponential
 from transformers.pipelines import Pipeline
@@ -1311,19 +1317,26 @@ def calculate_model(
     return topic_model, embeddings, reduced_embeddings, topics, probs
 
 
-def save_computed(
-    path, vectorizer_model, topics, probs, embeddings, reduced_embeddings
-):
-    with open(f"{path}-vectorizer_model_vocabulary.pickle", "wb") as f:
-        pickle.dump(vectorizer_model.vocabulary_, f)
-    with open(f"{path}-topics.pickle", "wb") as f:
-        pickle.dump(topics, f, pickle.HIGHEST_PROTOCOL)
-    with open(f"{path}-probs.pickle", "wb") as f:
-        pickle.dump(probs, f, pickle.HIGHEST_PROTOCOL)
-    with open(f"{path}-embeddings.pickle", "wb") as f:
-        pickle.dump(embeddings, f, pickle.HIGHEST_PROTOCOL)
-    with open(f"{path}-reduced_embeddings.pickle", "wb") as f:
-        pickle.dump(reduced_embeddings, f, pickle.HIGHEST_PROTOCOL)
+def _load_bertopic_snapshot(path: Path):
+    # BERTopic.load also accepts pickle, legacy PyTorch files, and remote models.
+    params = json.loads((path / "config.json").read_bytes())
+    params.pop("embedding_model", None)
+    model = _create_model_from_files(
+        json.loads((path / "topics.json").read_bytes()),
+        params,
+        load_file(path / "topic_embeddings.safetensors"),
+        load_file(path / "ctfidf.safetensors"),
+        json.loads((path / "ctfidf_config.json").read_bytes()),
+        warn_no_backend=False,
+    )
+    model.c_tf_idf_.check_format(full_check=True)
+    model.topic_aspects_ = {
+        aspect: {
+            topic: [tuple(pair) for pair in pairs] for topic, pairs in values.items()
+        }
+        for aspect, values in model.topic_aspects_.items()
+    }
+    return model
 
 
 def load_and_persist_model(
@@ -1362,7 +1375,7 @@ def load_and_persist_model(
     settings_hash = xxhash.xxh3_64_hexdigest(
         pickle.dumps(
             (
-                4,
+                5,
                 language,
                 model_identity(embedding_model),
                 tuple(representation_model)
@@ -1389,67 +1402,55 @@ def load_and_persist_model(
     path = Path(f"cache/{filename}")
     lock_path = Path(f"{path}.lock")
 
-    finished = path.with_suffix(".finished")
     lock = model_cache_lock(lock_path)
     with lock:
-        # 1) if no model passed in AND we've completed once, load everything
-        if topic_model is None and finished.exists():
+        if topic_model is None and (path / ".finished").exists():
             with log_time("load_from_cache", extra={"path": str(path)}):
-                with device_compute_lock(device):
-                    topic_model = BERTopic.load(
-                        str(path),
-                        embedding_model=load_embedding_model(embedding_model, device),
-                    )
-                # restore vectorizer vocabulary
-                with open(f"{path}-vectorizer_model_vocabulary.pickle", "rb") as f:
-                    v = pickle.load(f)
-                topic_model.vectorizer_model = LanguageProcessor(
-                    tokenizer_type=tokenizer_type,
-                    dictionary_type=dictionary_type,
-                    ngram_range=ngram_range,
-                    max_df=max_df,
-                    features=tokenizer_features,
-                    pos_filter=tokenizer_pos_filter,
-                    language=language,
-                    surface_filter=surface_filter,
-                    vocabulary=v,
-                ).vectorizer
-                # unpickle topics/probs/embeddings/reduced_embeddings
-                with open(f"{path}-topics.pickle", "rb") as f:
-                    topics = pickle.load(f)
-                with open(f"{path}-probs.pickle", "rb") as f:
-                    probs = pickle.load(f)
-                topic_model.probabilities_ = probs
-                with open(f"{path}-embeddings.pickle", "rb") as f:
-                    embeddings = pickle.load(f)
-                with open(f"{path}-reduced_embeddings.pickle", "rb") as f:
-                    reduced_embeddings = pickle.load(f)
-                # Restore persisted topic aspects and custom labels if present
                 try:
-                    aspects_path = Path(f"{path}-topic_aspects.pickle")
-                    labels_path = Path(f"{path}-custom_labels.pickle")
-                    if aspects_path.exists():
-                        with open(aspects_path, "rb") as f:
-                            topic_model.topic_aspects_ = pickle.load(f)
-                    if labels_path.exists():
-                        with open(labels_path, "rb") as f:
-                            topic_model.custom_labels_ = pickle.load(f)
-                        try:
-                            topic_model.set_topic_labels(topic_model.custom_labels_)
-                        except Exception:  # noqa: BLE001, S110
-                            pass
-                except Exception:  # noqa: BLE001, S110
-                    # Safe to continue without persisted labels/aspects
-                    pass
-                assert embeddings is not None
-                assert reduced_embeddings is not None
-                assert topics is not None
-                assert probs is not None
-                return path, topic_model, embeddings, reduced_embeddings, topics, probs
+                    arrays = load_file(path / "computed.safetensors")
+                    probs = arrays["probabilities"]
+                    embeddings = arrays["embeddings"]
+                    reduced_embeddings = arrays["reduced_embeddings"]
+                    cached_model = _load_bertopic_snapshot(path)
+                except (
+                    OSError,
+                    SafetensorError,
+                    AttributeError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                ) as exc:
+                    logger.warning(
+                        "Rebuilding unreadable BERTopic cache %s: %s", path, exc
+                    )
+                else:
+                    with device_compute_lock(device):
+                        cached_model.embedding_model = select_backend(
+                            load_embedding_model(embedding_model, device),
+                            verbose=cached_model.verbose,
+                        )
+                    cached_model.vectorizer_model = LanguageProcessor(
+                        tokenizer_type=tokenizer_type,
+                        dictionary_type=dictionary_type,
+                        ngram_range=ngram_range,
+                        max_df=max_df,
+                        features=tokenizer_features,
+                        pos_filter=tokenizer_pos_filter,
+                        language=language,
+                        surface_filter=surface_filter,
+                        vocabulary=cached_model.vectorizer_model.vocabulary_,
+                    ).vectorizer
+                    cached_model.probabilities_ = probs
+                    return (
+                        path,
+                        cached_model,
+                        embeddings,
+                        reduced_embeddings,
+                        cached_model.topics_,
+                        probs,
+                    )
 
-        # 2) otherwise compute new or re-save passed-in model
         check_cache_capacity()
-        finished.unlink(missing_ok=True)
         if topic_model is None:
             logger.warning(f"Computing model {path}")
             with (
@@ -1501,29 +1502,28 @@ def load_and_persist_model(
             )
             + 64 * 1024**2
         )
-        # 3) persist everything and mark finished
-        topic_model.save(
-            path,
-            serialization="safetensors",
-            save_embedding_model=False,
-            save_ctfidf=True,
-        )
-        save_computed(
-            path,
-            topic_model.vectorizer_model,
-            topics,
-            probs,
-            embeddings,
-            reduced_embeddings,
-        )
-
-        with open(f"{path}-topic_aspects.pickle", "wb") as f:
-            pickle.dump(topic_model.topic_aspects_, f, pickle.HIGHEST_PROTOCOL)
-        with open(f"{path}-custom_labels.pickle", "wb") as f:
-            pickle.dump(topic_model.custom_labels_, f, pickle.HIGHEST_PROTOCOL)
-        finished.touch()
         assert embeddings is not None
         assert reduced_embeddings is not None
         assert topics is not None
         assert probs is not None
+        with tempfile.TemporaryDirectory(dir=path.parent) as temporary:
+            staged = Path(temporary) / "snapshot"
+            topic_model.save(
+                staged,
+                serialization="safetensors",
+                save_embedding_model=False,
+                save_ctfidf=True,
+            )
+            save_file(
+                {
+                    "probabilities": np.ascontiguousarray(probs),
+                    "embeddings": np.ascontiguousarray(embeddings),
+                    "reduced_embeddings": np.ascontiguousarray(reduced_embeddings),
+                },
+                staged / "computed.safetensors",
+            )
+            (staged / ".finished").touch()
+            if path.exists() or path.is_symlink():
+                os.replace(path, Path(temporary) / "previous")
+            os.replace(staged, path)
         return path, topic_model, embeddings, reduced_embeddings, topics, probs

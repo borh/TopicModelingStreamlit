@@ -1,3 +1,4 @@
+from html import escape
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -64,7 +65,25 @@ def train(app):
         ("Max document frequency", 1.0),
     ]:
         number(app, label).set_value(value)
-    return button(app, "Compute!").click().run()
+    return button(app, "Run custom analysis").click().run()
+
+
+def test_course_button_runs_preset_and_keeps_advanced_edits_as_draft(lda_app):
+    number(lda_app, "Topics").set_value(3)
+    app = button(lda_app, "Run course analysis").click().run()
+    assert not app.exception
+    assert app.session_state["lda_result"][1].num_topics == 20
+    completed_run = app.markdown[1].value
+    assert "Quick exploration" in completed_run
+    assert app.dataframe[0].value["Mean topic share"].sum() == pytest.approx(1)
+
+    old_key = app.session_state["lda_result"][0]
+    next(
+        widget for widget in app.selectbox if widget.label == "Settings preset"
+    ).select("Full corpus")
+    button(app, "Apply preset").click().run()
+    assert app.session_state["lda_result"][0] == old_key
+    assert app.markdown[1].value == completed_run
 
 
 def test_training_is_explicit_and_labels_survive_navigation(lda_app):
@@ -72,32 +91,57 @@ def test_training_is_explicit_and_labels_survive_navigation(lda_app):
     assert "lda_result" not in lda_app.session_state
     app = train(lda_app)
     assert not app.exception
+    assert not app.get("plotly_chart")
+    assert not app.get("download_button")
     key, model, _, corpus, metadata, _, originals = app.session_state["lda_result"]
     assert model.num_topics == 3
     assert metadata["docid"].to_list() == list(range(len(corpus)))
     np.testing.assert_allclose(
-        app.dataframe[0].value.groupby("topic_id").probability.sum(), 1, atol=1e-5
+        app.dataframe[1].value.groupby("topic_id").probability.sum(), 1, atol=1e-5
     )
-    assert len(app.text) == 5
+    rendered_passages = [
+        el.proto.body
+        for el in app.get("html")
+        if 'class="corpus-passage"' in el.proto.body
+    ]
+    assert len(rendered_passages) == 5
     probabilities = gensim_lib.create_dtm(
         key, model, 3, corpus, metadata["author"].to_list(), collapsed=False
     ).reset_index(drop=True)
     expected = probabilities[0].nlargest(5).index.tolist()
-    assert [text.value for text in app.text] == [
-        "".join(originals[i]) for i in expected
+    assert rendered_passages == [
+        f'<p lang="ja" class="corpus-passage">{escape("".join(originals[i]))}</p>'
+        for i in expected
     ]
     number(app, "Topics").set_value(4).run()
     assert app.session_state["lda_result"][1].num_topics == 3
     app.text_input[0].set_value("Pets")
     button(app, "Save label").click().run()
     assert app.session_state["lda_labels"] == {0: "Pets"}
-    assert app.dataframe[0].value.query("topic_id == 0").label.eq("Pets").all()
+    assert app.dataframe[0].value.loc[0, "Label"] == "Pets"
     next(widget for widget in app.selectbox if widget.label == "Select topic").select(
         1
     ).run()
     assert app.session_state["lda_labels"] == {0: "Pets"}
-    assert len(app.get("download_button")) == 5
-    assert all(download.proto.ignore_rerun for download in app.get("download_button"))
+    assert set(app.dataframe[1].value.topic_id) == {1}
+    app.radio(key="lda_result_view").set_value("Explore").run()
+    assert app.get("plotly_chart")
+    downloads = app.get("download_button")
+    assert {download.proto.label for download in downloads} == {
+        "Download topic words",
+        "Download document topics",
+        "Download author topics",
+        "Download genre topics",
+        "Download topic labels",
+    }
+    assert all(download.proto.ignore_rerun for download in downloads)
+    next(toggle for toggle in app.toggle if toggle.label == "Show PyLDAvis").set_value(
+        True
+    ).run()
+    assert any(
+        download.proto.label == "Download interactive PyLDAvis"
+        for download in app.get("download_button")
+    )
     app.text_area[0].set_value("CAT CAT CAT")
     button(app, "Infer topics").click().run()
     assert not app.exception
@@ -108,6 +152,9 @@ def test_training_is_explicit_and_labels_survive_navigation(lda_app):
     button(app, "Infer topics").click().run()
     assert any("No vocabulary matches" in warning.value for warning in app.warning)
     assert not app.exception
+    app.radio(key="lda_result_view").set_value("Overview").run()
+    assert set(app.dataframe[1].value.topic_id) == {1}
+    assert app.dataframe[0].value.loc[0, "Label"] == "Pets"
 
 
 def test_failed_training_preserves_previous_model_and_sessions_are_isolated(lda_app):
@@ -122,7 +169,7 @@ def test_failed_training_preserves_previous_model_and_sessions_are_isolated(lda_
     )
     old_key = first.session_state["lda_result"][0]
     number(first, "Min document frequency").set_value(100)
-    button(first, "Compute!").click().run()
+    button(first, "Run custom analysis").click().run()
     assert not first.exception
     assert any("No vocabulary remains" in error.value for error in first.error)
     assert first.session_state["lda_result"][0] == old_key
@@ -140,15 +187,17 @@ def test_presets_reset_labels_and_active_preprocessing(lda_app):
     app = train(app)
     app.text_input[0].set_value("Pets")
     button(app, "Save label").click().run()
-    button(app, "Compute!").click().run()
+    button(app, "Run custom analysis").click().run()
     assert app.session_state["lda_labels"] == {0: "Pets"}
+    app.radio(key="lda_result_view").set_value("Explore").run()
     button(app, "Reset labels").click().run()
     assert app.session_state["lda_labels"] == {}
+    app.radio(key="lda_result_view").set_value("Overview").run()
     assert app.text_input[0].value == ""
     next(widget for widget in app.selectbox if widget.label == "Token form").select(
         "surface"
-    ).run()
+    )
     assert app.session_state["lda_preprocessing"]["lemma"] is True
-    button(app, "Compute!").click().run()
+    button(app, "Run custom analysis").click().run()
     assert app.session_state["lda_preprocessing"]["lemma"] is False
     assert not app.exception

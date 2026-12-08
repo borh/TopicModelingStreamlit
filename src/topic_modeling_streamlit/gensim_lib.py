@@ -1,6 +1,5 @@
 import logging
 import os
-import pickle
 import tempfile
 from colorsys import hsv_to_rgb, rgb_to_hsv
 from html import escape
@@ -9,6 +8,7 @@ from pathlib import Path
 
 import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import polars as pl
@@ -17,6 +17,8 @@ import streamlit as st
 from fugashi import Tagger
 from IPython.display import HTML, display
 from pyLDAvis import gensim_models
+from safetensors import SafetensorError
+from safetensors.numpy import load_file, save_file
 
 from topic_modeling_streamlit.cache_locks import device_compute_lock, model_cache_lock
 from topic_modeling_streamlit.security import (
@@ -31,6 +33,7 @@ from topic_modeling_streamlit.security import (
 logging.basicConfig(
     format="%(asctime)s : %(levelname)s : %(message)s", level=logging.INFO
 )
+logger = logging.getLogger(__name__)
 
 
 # # @st.cache_resource
@@ -231,8 +234,49 @@ def pyldavis_html(cache_key, _model, corpus, _dictionary) -> str:
         mds="mmds",
         n_jobs=1,
     )
-    html = pyLDAvis.prepared_data_to_html(data)
-    return html
+    controls = """
+    <style>
+    @media (max-width: 1225px) {
+        #lda_view { overflow-x: auto; }
+        #lda_view > svg { display: block; }
+        #lda_view-top {
+            position: sticky;
+            left: 0;
+            width: 100% !important;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+        #lda_view-top > div {
+            box-sizing: border-box;
+            max-width: 100%;
+            height: auto !important;
+            margin-right: 0 !important;
+        }
+        #lda_view-lambdaInput {
+            display: flex !important;
+            flex-direction: column;
+            gap: 4px;
+        }
+        #lda_view-lambdaZero {
+            height: auto !important;
+            padding: 0 !important;
+        }
+        #lda_view-sliderdiv {
+            box-sizing: border-box;
+            max-width: 100%;
+            height: auto !important;
+            float: none !important;
+            padding: 0 !important;
+            margin: 0 !important;
+        }
+        #lda_view-lambda, #lda_view-sliderdiv svg { max-width: 100%; }
+        #lda_view-lamlabel { margin: 0 !important; }
+        #lda_view-top button { min-height: 28px; margin-block: 3px; }
+    }
+    </style>
+    """
+    return controls + pyLDAvis.prepared_data_to_html(data, visid="lda_view")
 
 
 @st.cache_data(max_entries=5, ttl=3600)
@@ -401,45 +445,85 @@ def load_or_train_lda(cache_key, docs, **settings):
             raise ValueError(f"{name} must be between 1 and {maximum}.")
     directory = Path("cache/lda")
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{cache_key}.pickle"
+    path = directory / f"{cache_key}.safetensors"
+    min_df = settings.pop("min_df")
+    max_df = settings.pop("max_df")
     with model_cache_lock(path.with_suffix(".lock")):
-        if path.exists():
-            try:
-                with path.open("rb") as file:
-                    return pickle.load(file)
-            except (EOFError, pickle.UnpicklingError):
-                path.unlink()
-        check_cache_capacity()
         dictionary = Dictionary([[token for token in doc if token] for doc in docs])
-        dictionary.filter_extremes(
-            no_below=settings.pop("min_df"), no_above=settings.pop("max_df")
-        )
+        dictionary.filter_extremes(no_below=min_df, no_above=max_df)
         if not dictionary:
             raise ValueError(
                 "No vocabulary remains. Lower min document frequency or raise max document frequency."
             )
         corpus = [dictionary.doc2bow(doc) for doc in docs]
+        model_settings = dict(
+            id2word=dictionary, alpha="auto", eta="auto", eval_every=None, **settings
+        )
+        if path.exists():
+            try:
+                snapshot = load_file(path)
+                model = LdaModel(**model_settings)
+                model.eta = model.eta.copy()
+                for name, target in (
+                    ("alpha", model.alpha),
+                    ("eta", model.eta),
+                    ("state_eta", model.state.eta),
+                    ("sstats", model.state.sstats),
+                ):
+                    stored = snapshot[name]
+                    if stored.shape != target.shape or stored.dtype != target.dtype:
+                        raise ValueError(f"Invalid cached LDA array: {name}")
+                    target[:] = stored
+                model.state.numdocs, model.num_updates = map(int, snapshot["counts"])
+                position, has_gauss = map(int, snapshot["random_position"])
+                keys = snapshot["random_keys"]
+                if (
+                    keys.shape != (624,)
+                    or keys.dtype != np.uint32
+                    or not 0 <= position <= 624
+                    or has_gauss not in (0, 1)
+                ):
+                    raise ValueError("Invalid cached LDA random state.")
+                model.random_state.set_state(
+                    (
+                        "MT19937",
+                        keys,
+                        position,
+                        has_gauss,
+                        float(snapshot["random_gaussian"].item()),
+                    )
+                )
+                model.sync_state()
+                return model, dictionary, corpus
+            except (OSError, SafetensorError, KeyError, TypeError, ValueError) as exc:
+                logger.warning("Rebuilding unreadable LDA cache %s: %s", path, exc)
+        check_cache_capacity()
         with device_compute_lock("cpu"):
-            model = LdaModel(
-                corpus=corpus,
-                id2word=dictionary,
-                alpha="auto",
-                eta="auto",
-                eval_every=None,
-                **settings,
-            )
-        result = model, dictionary, corpus
+            model = LdaModel(corpus=corpus, **model_settings)
+        _, keys, position, has_gauss, cached_gaussian = model.random_state.get_state()
         temporary = None
         try:
             with tempfile.NamedTemporaryFile(dir=directory, delete=False) as file:
                 temporary = Path(file.name)
-                pickle.dump(result, file, protocol=pickle.HIGHEST_PROTOCOL)
+            save_file(
+                {
+                    "alpha": model.alpha,
+                    "eta": model.eta,
+                    "state_eta": model.state.eta,
+                    "sstats": model.state.sstats,
+                    "counts": np.array([model.state.numdocs, model.num_updates]),
+                    "random_keys": keys,
+                    "random_position": np.array([position, has_gauss]),
+                    "random_gaussian": np.array(cached_gaussian),
+                },
+                temporary,
+            )
             check_cache_capacity()
             os.replace(temporary, path)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
-        return result
+        return model, dictionary, corpus
 
 
 def parse_topic_labels(data, num_topics):

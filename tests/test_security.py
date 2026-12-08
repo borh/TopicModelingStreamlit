@@ -83,6 +83,12 @@ def test_publishing_is_explicit_bounded_and_atomic(tmp_path, monkeypatch):
     path = tmp_path / "published/gensim" / f"{'a' * 16}.json"
     assert path.stat().st_mode & 0o777 == 0o640
     original = path.read_bytes()
+    public_analyses.publish_analysis("gensim", "a" * 16, topics, {"topics": topics})
+    with pytest.raises(ValueError, match="already exists"):
+        public_analyses.publish_analysis(
+            "gensim", "a" * 16, topics, {"topics": b"changed"}
+        )
+    assert path.read_bytes() == original
     monkeypatch.setattr(public_analyses, "MAX_ANALYSIS_BYTES", 1)
     with pytest.raises(ValueError, match="10 MB"):
         public_analyses.publish_analysis("gensim", "a" * 16, topics, {})
@@ -97,6 +103,44 @@ def test_publishing_is_explicit_bounded_and_atomic(tmp_path, monkeypatch):
     with pytest.raises(PermissionError):
         public_analyses.publish_analysis("gensim", "a" * 16, topics, {})
     assert path.read_bytes() == original
+
+
+def test_publishing_changed_labels_creates_a_separate_snapshot(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    first = b"topic_id,label\n0,first\n"
+    second = b"topic_id,label\n0,second\n"
+    key = public_analyses.publish_analysis("bertopic", None, first, {"topics": first})
+    other = public_analyses.publish_analysis(
+        "bertopic", None, second, {"topics": second}
+    )
+    assert key != other
+    assert (
+        public_analyses.publish_analysis("bertopic", None, first, {"topics": first})
+        == key
+    )
+    assert {path.stem for path in (tmp_path / "published/bertopic").glob("*.json")} == {
+        key,
+        other,
+    }
+
+
+def test_publication_never_replaces_a_target_created_during_commit(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    link = public_analyses.os.link
+
+    def create_target_first(source, target):
+        target.write_bytes(b"existing snapshot")
+        link(source, target)
+
+    monkeypatch.setattr(public_analyses.os, "link", create_target_first)
+    key = "a" * 16
+    with pytest.raises(ValueError, match="already exists"):
+        public_analyses.publish_analysis("gensim", key, b"new snapshot", {})
+    assert (
+        tmp_path / "published/gensim" / f"{key}.json"
+    ).read_bytes() == b"existing snapshot"
 
 
 def test_ninth_request_waits_for_a_free_slot(tmp_path, monkeypatch):
